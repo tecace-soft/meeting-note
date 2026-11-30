@@ -34,6 +34,7 @@ export interface ProjectRow {
   name: string;
   notes?: Array<string | number> | null;
   created_at?: string | null;
+  shared_users?: unknown;
 }
 
 export interface DataContext {

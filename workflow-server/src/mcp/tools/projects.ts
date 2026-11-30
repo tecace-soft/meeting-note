@@ -17,12 +17,18 @@ function uniqueProjectIdsFromNotes(notes: NoteRow[]): string[] {
   return [...ids];
 }
 
+const PROJECT_LIST_SELECT = 'id, user_id, name, notes, created_at, shared_users';
+
+function isSharedWith(project: ProjectRow, userId: string | undefined): boolean {
+  return Boolean(userId) && Array.isArray(project.shared_users) && project.shared_users.includes(userId);
+}
+
 async function fetchProjectRowsByIds(projectIds: string[]): Promise<ProjectRow[]> {
   if (projectIds.length === 0) return [];
   const { supabase } = getDataContext();
   const { data, error } = await supabase
     .from('project')
-    .select('id, user_id, name, notes, created_at')
+    .select(PROJECT_LIST_SELECT)
     .in('id', projectIds);
   if (error) throw error;
   return ((data as ProjectRow[]) ?? []);
@@ -42,12 +48,19 @@ export function registerProjectTools(server: McpServer): void {
       const { supabase } = getDataContext();
       const userId = getScopedUserId();
       const resolvedLimit = clampLimit(limit, 50, 100);
-      let ownedProjectQuery = supabase.from('project').select('id, user_id, name, notes, created_at').order('name').limit(resolvedLimit);
+      let ownedProjectQuery = supabase.from('project').select(PROJECT_LIST_SELECT).order('name').limit(resolvedLimit);
       if (userId) ownedProjectQuery = ownedProjectQuery.eq('user_id', userId);
       const { data, error } = await ownedProjectQuery;
       if (error) return errorResult(error.message);
       const ownedProjects = ((data as ProjectRow[]) ?? []);
       const projectsById = new Map(ownedProjects.map((project) => [String(project.id), project]));
+      // Projects shared with me at the project level (shared_users @> {me}), the same rule as
+      // the app's project_owner_select. Without a scoped user every project is already listed.
+      if (userId) {
+        const { data: sharedData, error: sharedError } = await supabase.from('project').select(PROJECT_LIST_SELECT).contains('shared_users', [userId]).order('name').limit(resolvedLimit);
+        if (sharedError) return errorResult(sharedError.message);
+        for (const project of (sharedData as ProjectRow[]) ?? []) projectsById.set(String(project.id), project);
+      }
 
       let accessibleNotesQuery = supabase.from('note').select(NOTE_METADATA_SELECT).order('meeting_at', { ascending: false, nullsFirst: false }).order('created_at', { ascending: false }).limit(500);
       accessibleNotesQuery = applyNoteAccessScope(accessibleNotesQuery, await noteAccessFilter(userId));
@@ -65,8 +78,9 @@ export function registerProjectTools(server: McpServer): void {
       const accessibleNoteCountByProject = new Map<string, number>();
       // Which note owners reference each project id. A note owner can write any id into their
       // own note.projects, so a non-owned project row is only surfaced when one of the
-      // referencing accessible notes belongs to that project's owner; otherwise a forged
-      // reference would reveal another user's project name and created_at.
+      // referencing accessible notes belongs to that project's owner, or when the project is
+      // shared with me anyway; otherwise a forged reference would reveal another user's project
+      // name and created_at.
       const noteOwnersByProject = new Map<string, Set<string>>();
       for (const note of accessibleNotes) {
         for (const projectId of note.projects ?? []) {
@@ -80,7 +94,7 @@ export function registerProjectTools(server: McpServer): void {
       try {
         for (const project of await fetchProjectRowsByIds(missingProjectIds)) {
           const owner = typeof project.user_id === 'string' ? project.user_id : '';
-          if (!noteOwnersByProject.get(String(project.id))?.has(owner)) continue;
+          if (!noteOwnersByProject.get(String(project.id))?.has(owner) && !isSharedWith(project, userId)) continue;
           projectsById.set(String(project.id), project);
         }
       } catch (projectError) {
@@ -103,7 +117,7 @@ export function registerProjectTools(server: McpServer): void {
             name: project.name ?? `Project ${project.id}`,
             noteCount,
             createdAt: project.created_at ?? null,
-            access: owned ? 'owned' : 'from-accessible-shared-notes',
+            access: owned ? 'owned' : isSharedWith(project, userId) ? 'shared' : 'from-accessible-shared-notes',
           };
         }),
       });
