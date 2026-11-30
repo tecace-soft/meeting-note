@@ -22,11 +22,13 @@ final authControllerProvider =
 
 /// The signed-in user's canonical id: the Supabase session user, which is the
 /// id notes store in user_id (the repositories compare ownership with it too).
-/// Null while signed out. Re-read whenever the auth state changes.
-final currentUserIdProvider = FutureProvider<String?>((ref) {
-  ref.watch(authControllerProvider);
-  return MobileSupabaseSession.cachedUserId();
-});
+/// Null while signed out. autoDispose: read when a screen starts watching it and
+/// dropped when none does, so a later sign-in as someone else is read fresh. It
+/// does not watch authControllerProvider, which would start a session restore
+/// (an MSAL call with a timeout) in any screen that only needs the id.
+final currentUserIdProvider = FutureProvider.autoDispose<String?>(
+  (ref) => MobileSupabaseSession.cachedUserId(),
+);
 
 class AuthState {
   const AuthState({
