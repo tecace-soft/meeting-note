@@ -44,7 +44,9 @@ const parseJson = (body: unknown) => {
 const isTable = (url: URL, table: string) => url.hostname === 'supabase.invalid' && url.pathname === `/rest/v1/${table}`;
 const isRpc = (url: URL, name: string) => url.hostname === 'supabase.invalid' && url.pathname === `/rest/v1/rpc/${name}`;
 const noCheckpoint: Override = (url, method) => (isTable(url, 'workflow_transcript_checkpoint') && method === 'GET' ? Response.json(null) : undefined);
-const noNote: Override = (url, method) => (isTable(url, 'note') && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.') ? Response.json(null) : undefined);
+// No note exists when the sweep checks (select=*); the owner read-back after the run's own
+// note upsert (select=user_id) still sees the job user's note from the shared fixture.
+const noNote: Override = (url, method) => (isTable(url, 'note') && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.') && url.searchParams.get('select') !== 'user_id' ? Response.json(null) : undefined);
 
 // The shared offline fixture with the S10 RPCs emulated (state.s10Schema), plus overrides.
 async function fixture(t: test.TestContext, ...overrides: Override[]): Promise<Fixture> {
@@ -543,6 +545,12 @@ test('resume converges to completed from a persisted note of the same user; a lo
   assert.equal(rpcCalls(f, 'workflow_job_begin_execution').length, 0, 'a note lookup deferral uses no execution attempt');
   f.reset(); noteMode = 'foreign';
   assert.equal(await recoverAndSettle(f, claimRow({ jobId: 'foreign-note-job' })), 'resumed', 'another user\'s note never completes this job');
+  // The resumed run reaches the ignoreDuplicates note upsert, reads the owner back and stops (F3).
+  const foreign = terminal(f, 'foreign-note-job')!;
+  assert.deepEqual([foreign.status, foreign.error], ['failed', 'This note belongs to another user.']);
+  assert.ok(!completedJobResults.has('foreign-note-job'), 'nothing cached for the foreign note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'user_memory') && c.method !== 'GET'), 'no memory fold for the foreign note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note_insight')), 'no insight for the foreign note');
   completedJobResults.delete('foreign-note-job');
 });
 

@@ -24,6 +24,7 @@ const {
   parseAttachmentSection, fallbackAttachmentSection, generateAttachmentSummarySection,
 } = await import('./pipeline/attachments.js');
 const { inferMeetingStartAt, insertNote, runSummarizeAudio } = await import('./pipeline/summarize.js');
+const { NoteOwnershipConflictError } = await import('./pipeline/errors.js');
 const { finalizeNoteMemory, autoIdentifySpeakersAtIngest } = await import('./pipeline/finalize.js');
 
 type DbError = { message: string; code?: string };
@@ -338,6 +339,9 @@ type RunnerOptions = {
   memory?: unknown;
   summaryPrompt?: unknown;
   noteError?: DbError;
+  // Owner read back after the note write (F3). undefined = the job user; null = no row.
+  savedNoteOwner?: string | null;
+  savedNoteReadError?: DbError;
   reply?: (call: GeminiCall) => GeminiReply;
 };
 
@@ -350,6 +354,10 @@ function runnerBoundary(t: test.TestContext, options: RunnerOptions = {}) {
     }
     if (call.table === 'user_memory') return { data: options.memory === undefined ? null : { memory: options.memory } };
     if (call.table === 'summary_prompt') return { data: options.summaryPrompt === undefined ? null : { prompt: options.summaryPrompt } };
+    if (call.table === 'note' && call.op === 'select') {
+      if (options.savedNoteReadError) return { error: options.savedNoteReadError };
+      return { data: options.savedNoteOwner === null ? null : { user_id: options.savedNoteOwner ?? 'u1' } };
+    }
     if (call.table === 'note' && options.noteError) return { error: options.noteError };
     return undefined;
   }, trace);
@@ -392,8 +400,10 @@ test('runSummarizeAudio happy path: stage writes, summary call, usage, note, che
   assert.deepEqual(trace, [
     'workflow_job.update', 'workflow_transcription_settings.select', 'workflow_job.update', 'workflow_transcript_checkpoint.select',
     'user_memory.select', 'workflow_job.update', 'gemini.generate', 'workflow_usage.insert', 'workflow_job.update',
-    'note.upsert', 'workflow_transcript_checkpoint.delete',
+    'note.upsert', 'note.select', 'workflow_transcript_checkpoint.delete',
   ]);
+  const ownerRead = calls.find((c) => c.table === 'note' && c.op === 'select')!;
+  assert.deepEqual([ownerRead.columns, ownerRead.filters], ['user_id', [['eq', 'id', 'n1']]], 'the saved note owner is read back by id');
   assert.ok(!calls.some((c) => c.table === 'summary_prompt'), 'a non-blank override skips the saved prompt');
 
   // Exactly one summary call (alternate-language summary disabled) with the pinned shape.
@@ -543,6 +553,37 @@ test('runSummarizeAudio propagates a note write failure and keeps the transcript
   await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), (error) => error === noteError);
   assert.ok(!calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'), 'checkpoint kept for the retry');
   assert.equal(jobUpdates(calls).at(-1)?.stage, 'saving note');
+});
+
+test('runSummarizeAudio stops with NoteOwnershipConflictError when the saved note belongs to another user', async (t) => {
+  // The upsert ignores duplicates, so a job queued before the route check (S10 resume, orphan
+  // sweep) whose noteId is someone else's note "succeeds" without writing. Nothing after it
+  // may treat that note as the job user's.
+  quiet(t);
+  const { calls } = runnerBoundary(t, { savedNoteOwner: 'someone-else' });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), (error: any) => {
+    assert.equal(error.name, 'NoteOwnershipConflictError');
+    assert.equal(error.status, 403);
+    assert.equal(error.message, 'This note belongs to another user.');
+    assert.equal(error instanceof NoteOwnershipConflictError, true);
+    return true;
+  });
+  assert.ok(!calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'), 'stops right after the owner read');
+  assert.deepEqual(calls.filter((c) => c.table === 'note').map((c) => c.op), ['upsert', 'select']);
+  assert.equal(jobUpdates(calls).at(-1)?.stage, 'saving note', 'no terminal write from the pipeline');
+});
+
+test('runSummarizeAudio fails closed when the saved note cannot be read back', async (t) => {
+  quiet(t);
+  const readError = { code: '08006', message: 'connection lost' };
+  const failed = runnerBoundary(t, { savedNoteReadError: readError });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), (error) => error === readError);
+  assert.ok(!failed.calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'));
+  (supabase.from as unknown as { mock: { restore(): void } }).mock.restore();
+  (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
+  const missing = runnerBoundary(t, { savedNoteOwner: null });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), { message: 'Note n1 was not found after saving it.' });
+  assert.ok(!missing.calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'));
 });
 
 test('runSummarizeAudio with attachments: upload, summary parts, attachment section call and usage', async (t) => {

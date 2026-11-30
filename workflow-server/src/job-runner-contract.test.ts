@@ -419,6 +419,29 @@ test('runner failure: failed write with the message, error log and an ops incide
   await until(() => incidentQueries(f).length > 0, 'the incident to be filed');
 });
 
+test('runner: a job whose noteId turns out to be a note owned by another user fails without completing or enriching', async (t) => {
+  // A job queued before the route check (or resumed by the sweep) bypasses the 403. The
+  // ignoreDuplicates upsert then writes nothing, and the owner read-back stops the run.
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  t.mock.method(console, 'log', () => undefined);
+  const error = t.mock.method(console, 'error', () => undefined);
+  const f = await fixture(t, noCheckpoint);
+  f.state.noteOwner = OTHER;
+  completedJobResults.delete('job-foreign');
+  await processSummarizeJob('job-foreign', input());
+  const patches = jobPatches(f, 'job-foreign').map(withoutUpdatedAt);
+  assert.deepEqual(patches.at(-1), { status: 'failed', stage: 'failed', progress: 100, error: 'This note belongs to another user.' });
+  assert.ok(!patches.some((p) => p.status === 'completed'), 'never completed');
+  assert.ok(!completedJobResults.has('job-foreign'), 'nothing cached');
+  const after = f.state.calls.findIndex((c) => isTable(c.url, 'note') && c.method === 'POST');
+  assert.ok(after >= 0, 'the idempotent note upsert ran');
+  const later = f.state.calls.slice(after + 1).filter((c) => c.url.hostname === 'supabase.invalid' && !isTable(c.url, 'workflow_job') && !isTable(c.url, 'feedback_issues'));
+  assert.deepEqual(later.map((c) => `${c.method} ${c.url.pathname}`), ['GET /rest/v1/note'], 'only the owner read-back follows the upsert: no checkpoint delete, memory fold or insight');
+  assert.ok(warn.mock.calls.some((c) => String(c.arguments[0]).startsWith('Workflow job job-foreign stopped: note fixture-note belongs to another user')));
+  assert.equal(error.mock.callCount(), 0, 'not logged as a system failure');
+  await until(() => incidentQueries(f).length > 0, 'the security incident to be filed');
+});
+
 test('runner no-speech: failed with the localized guidance, no error log and no incident', async (t) => {
   const log = t.mock.method(console, 'log', () => undefined);
   const error = t.mock.method(console, 'error', () => undefined);
