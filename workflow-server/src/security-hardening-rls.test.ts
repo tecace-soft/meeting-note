@@ -77,3 +77,55 @@ test('security audit hardening migration is all-or-nothing', { timeout: 30000 },
   const policies = await db.query<{ n: number }>("select count(*)::int as n from pg_policies where policyname in ('chat_author_update', 'note_image_owner_insert')");
   assert.equal(policies.rows[0].n, 0, 'no later policy was created');
 });
+
+// The PRE/POST checks Andrew runs in the SQL Editor live in the checks doc. Run them exactly as
+// written, so a syntax or column error is caught here rather than in production.
+test('the documented PRE and POST checks run and report the expected values', { timeout: 30000 }, async (t) => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const read = (path: string) => readFile(new URL('../../' + path, import.meta.url), 'utf8');
+  const doc = await read('docs/refactor/SECURITY_2026_11_CHECKS.md');
+  const block = (heading: string) => {
+    const section = doc.slice(doc.indexOf(heading));
+    const start = section.indexOf('```sql\n') + '```sql\n'.length;
+    return section.slice(start, section.indexOf('\n```', start));
+  };
+  const pre = block('## 1.');
+  const post = block('## 2.');
+  assert.match(pre, /recipient_regenerations_30d;$/);
+  assert.match(post, /chat_update_project_check;/);
+
+  await db.exec(await read('supabase/tests/security_hardening_fixture_schema.sql'));
+  // Columns the checks read, with the names and types of the repo migrations.
+  await db.exec(`
+    create table public.file (id text primary key, user_id text not null, bucket text not null default 'meeting-recordings', storage_path text not null);
+    create table public.workflow_job (id text primary key, user_id text not null, note_id text);
+    create table public.note_insight (note_id text primary key, user_id text not null);
+    create table public.workflow_usage (id serial primary key, note_id text, user_id text not null, stage text not null, created_at timestamptz not null default now());
+    insert into storage.objects (bucket_id, name, owner_id) values
+      ('meeting-recordings', 'android/victim/victim-note/a.m4a', null),
+      ('meeting-recordings', 'legacy-uuid/b.webm', null),
+      ('meeting-recordings', 'uuid/c.webm', 'victim');
+    insert into public.file (id, user_id, storage_path) values ('f1', 'victim', 'legacy-uuid/b.webm'), ('f2', 'reader', 'legacy-uuid/b.webm');
+    insert into public.workflow_job (id, user_id, note_id) values ('j1', 'victim', 'victim-note'), ('j2', 'attacker', 'victim-note');
+    insert into public.note_insight (note_id, user_id) values ('victim-note', 'victim');
+    insert into public.workflow_usage (note_id, user_id, stage) values ('victim-note', 'reader', 'summary-regeneration'), ('victim-note', 'victim', 'summary-regeneration');
+  `);
+  const before = (await db.query<Record<string, unknown>>(pre)).rows;
+  assert.equal(before.length, 1, 'PRE returns one row');
+  const counts = Object.fromEntries(Object.entries(before[0]).map(([k, v]) => [k, typeof v === 'boolean' ? v : Number(v)]));
+  assert.deepEqual(counts, {
+    anon_exec_add_rpc: true, auth_exec_add_rpc: true, anon_exec_remove_rpc: true, auth_exec_remove_rpc: true,
+    null_owner_audio_objects: 2, null_owner_android_objects: 1, null_owner_audio_without_file_row: 1, null_owner_audio_multi_owner_rows: 1,
+    note_image_rows_failing_new_rule: 1, chat_rows_author_cannot_edit_after: 0, jobs_on_foreign_note: 1, insight_owner_mismatch: 0,
+    recipient_regenerations_30d: 1,
+  });
+
+  await db.exec(await read('supabase/migrations/20261107120000_security_audit_hardening.sql'));
+  const after = (await db.query<Record<string, unknown>>(post)).rows;
+  assert.equal(after.length, 1, 'POST returns one row');
+  assert.deepEqual(Object.fromEntries(Object.entries(after[0]).map(([k, v]) => [k, typeof v === 'boolean' ? v : Number(v)])), {
+    client_can_exec_rpcs: false, service_can_exec_rpcs: true, open_definer_fns_with_p_user_id: 0,
+    image_select_folder_check: 1, note_image_folder_checks: 2, chat_update_project_check: 1,
+  });
+});
