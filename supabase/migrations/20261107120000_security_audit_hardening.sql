@@ -4,6 +4,12 @@
 --   * every client writes note images under "<own sub>/<noteId>/..." (web and mobile),
 --     and the storage INSERT policy already forces that first folder to be the uploader;
 --   * chat messages are only ever inserted or edited inside a project the author can access.
+--
+-- One transaction: every statement below is transactional DDL (revoke/grant, drop/create policy),
+-- so a failure part-way rolls the whole file back instead of leaving, e.g., the note_image
+-- SELECT policy dropped without its replacement. Safe to re-run (drop if exists + create).
+
+begin;
 
 -- ---------------------------------------------------------------------------------------------
 -- 1) Service-only SECURITY DEFINER RPCs must not be callable by anon/authenticated.
@@ -98,3 +104,5 @@ with check (
        or coalesce(shared_users, array[]::text[]) @> array[auth.jwt() ->> 'sub']
   )
 );
+
+commit;

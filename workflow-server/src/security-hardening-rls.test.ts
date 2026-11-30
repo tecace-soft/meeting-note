@@ -57,3 +57,23 @@ test('security audit hardening migration (2026-11-07)', { timeout: 30000 }, asyn
     });
   });
 });
+
+test('security audit hardening migration is all-or-nothing', { timeout: 30000 }, async (t) => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const sql = (path: string) => readFile(new URL('../../' + path, import.meta.url), 'utf8');
+  const migration = await sql('supabase/migrations/20261107120000_security_audit_hardening.sql');
+  assert.match(migration, /^begin;$/m, 'opens one explicit transaction');
+  assert.match(migration.trimEnd(), /\ncommit;$/, 'and commits it as the last statement');
+  await db.exec(await sql('supabase/tests/security_hardening_fixture_schema.sql'));
+  // Make the second statement group fail: the first revoke must roll back with it. (One PGlite
+  // exec is one implicit transaction anyway; the explicit begin/commit asserted above is what
+  // keeps this true for runners that send the statements one at a time.)
+  await db.exec('drop function public.remove_note_from_project_for_user(text, text, text)');
+  await assert.rejects(db.exec(migration), /remove_note_from_project_for_user/);
+  await db.exec('rollback');
+  const { rows } = await db.query<{ ok: boolean }>("select has_function_privilege('anon', 'public.add_note_to_project_for_user(text, text, text)', 'execute') as ok");
+  assert.equal(rows[0].ok, true, 'the earlier revoke was rolled back');
+  const policies = await db.query<{ n: number }>("select count(*)::int as n from pg_policies where policyname in ('chat_author_update', 'note_image_owner_insert')");
+  assert.equal(policies.rows[0].n, 0, 'no later policy was created');
+});
