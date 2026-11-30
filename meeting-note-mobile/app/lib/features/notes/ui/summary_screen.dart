@@ -973,6 +973,13 @@ class _ActionBarState extends ConsumerState<_ActionBar> {
   Widget build(BuildContext context) {
     final note = widget.note;
     final t = ref.watch(appTextProvider);
+    // Regenerating rewrites the summary, so only the note owner is offered it
+    // (DEC-0027). Hidden while the user id is unknown; the server also refuses
+    // to save a share recipient's regeneration.
+    final currentUserId = ref.watch(currentUserIdProvider).valueOrNull;
+    final isOwner = currentUserId != null &&
+        currentUserId.isNotEmpty &&
+        currentUserId == note.ownerId;
     return SafeArea(
       top: false,
       child: Container(
@@ -1040,46 +1047,47 @@ class _ActionBarState extends ConsumerState<_ActionBar> {
                 );
               }),
             ),
-            _ActionText(
-              label: t('note.regenerate'),
-              active: _activeAction == 'Regenerate',
-              onTap: note.transcript.isEmpty
-                  ? null
-                  : () =>
-                      _runAction('Regenerate', t('note.regenerate'), () async {
-                      final confirmed = await showDialog<bool>(
-                        context: context,
-                        builder: (context) => AlertDialog(
-                          title: Text(t('note.regenConfirmTitle')),
-                          content: Text(
-                            t('note.regenConfirmBody'),
+            if (isOwner)
+              _ActionText(
+                label: t('note.regenerate'),
+                active: _activeAction == 'Regenerate',
+                onTap: note.transcript.isEmpty
+                    ? null
+                    : () =>
+                        _runAction('Regenerate', t('note.regenerate'), () async {
+                        final confirmed = await showDialog<bool>(
+                          context: context,
+                          builder: (context) => AlertDialog(
+                            title: Text(t('note.regenConfirmTitle')),
+                            content: Text(
+                              t('note.regenConfirmBody'),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(context, false),
+                                child: Text(t('common.cancel')),
+                              ),
+                              FilledButton(
+                                onPressed: () => Navigator.pop(context, true),
+                                child: Text(t('note.regenerate')),
+                              ),
+                            ],
                           ),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(context, false),
-                              child: Text(t('common.cancel')),
-                            ),
-                            FilledButton(
-                              onPressed: () => Navigator.pop(context, true),
-                              child: Text(t('note.regenerate')),
-                            ),
-                          ],
-                        ),
-                      );
-                      if (confirmed != true) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text(t('note.regenerating'))),
-                      );
-                      final summary = await ref
-                          .read(notesRepositoryProvider)
-                          .regenerateSummary(note);
-                      widget.onNoteChanged(note.copyWith(summaryEdit: summary));
-                      if (!mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text(t('note.summaryRegenerated'))),
-                      );
-                    }),
-            ),
+                        );
+                        if (confirmed != true) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(t('note.regenerating'))),
+                        );
+                        final summary = await ref
+                            .read(notesRepositoryProvider)
+                            .regenerateSummary(note);
+                        widget.onNoteChanged(note.copyWith(summaryEdit: summary));
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(t('note.summaryRegenerated'))),
+                        );
+                      }),
+              ),
           ],
         ),
       ),
