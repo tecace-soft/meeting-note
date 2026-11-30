@@ -233,9 +233,9 @@
       "order": 1,
       "revision": "2026-10-20.1",
       "summary": "main 커밋 히스토리 다이제스트와 서비스별 버전 추적 방식.",
-      "verified_body_hash": "1d1c4549520b0cffc3f7311667029ef8db64b0a29cf0af7ee820e3c17c278717",
-      "verified_revision": "5ad3803de39fbcd760c6363fa3c78df98bfdad4b",
-      "verified_at": "2026-10-20",
+      "verified_body_hash": "46b3ceaa20bdeda13990c42ec3231e1d65561ac11bc65d1afc185e4f55641562",
+      "verified_revision": "38819db829fd35014f8fde2e3be25f9b2725b556",
+      "verified_at": "2026-11-30",
       "verified_by": "Andrew Yoo"
     }
   ]
