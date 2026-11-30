@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/auth_token_store.dart';
 import '../data/microsoft_auth_models.dart';
 import '../data/microsoft_auth_service.dart';
+import '../data/mobile_supabase_session.dart';
 import '../data/supabase_token_service.dart';
 import '../../notes/data/notes_repository.dart';
 
@@ -18,6 +19,14 @@ final supabaseTokenServiceProvider = Provider<SupabaseTokenService>((ref) {
 
 final authControllerProvider =
     NotifierProvider<AuthController, AuthState>(AuthController.new);
+
+/// The signed-in user's canonical id: the Supabase session user, which is the
+/// id notes store in user_id (the repositories compare ownership with it too).
+/// Null while signed out. Re-read whenever the auth state changes.
+final currentUserIdProvider = FutureProvider<String?>((ref) {
+  ref.watch(authControllerProvider);
+  return MobileSupabaseSession.cachedUserId();
+});
 
 class AuthState {
   const AuthState({

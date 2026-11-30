@@ -607,3 +607,22 @@ describe('SummaryHistory transcript edit', () => {
     expect((await screen.findAllByTestId('editor-persist-error'))[0]).toHaveTextContent('Transcript translation save did not update the note.');
   });
 });
+
+describe('SummaryHistory regenerate summary is owner-only', () => {
+  it('shows Regenerate on an owned note', async () => {
+    await mountLoaded();
+    fireEvent.click(first('Alpha note'));
+    await screen.findAllByRole('region', { name: 'Note detail' });
+    expect(screen.getAllByRole('button', { name: 'regenerateSummary' }).length).toBeGreaterThan(0);
+  });
+
+  it('hides Regenerate on a note shared with me', async () => {
+    h.queryHistoryNotes.mockResolvedValue(ok([SHARED]));
+    mount();
+    fireEvent.click((await screen.findAllByText('Beta note'))[0]);
+    await screen.findAllByRole('region', { name: 'Note detail' });
+    expect(screen.getAllByRole('button', { name: 'share' }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('button', { name: 'regenerateSummary' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Regenerate')).not.toBeInTheDocument();
+  });
+});
