@@ -163,6 +163,7 @@ async function createAndroidRecordingJob(req: IncomingMessage, res: ServerRespon
       promptId: upload.fields.promptId,
       userId: tokenUserId,
     });
+    // The last drain check: refuse before anything is stored.
     if (isDraining()) throw new ServerDrainingError();
     const { storagePath, signedUrl } = await uploadAndroidAudioToStorage({
       userId: tokenUserId,
@@ -197,8 +198,11 @@ async function createAndroidRecordingJob(req: IncomingMessage, res: ServerRespon
       attachments: [],
       language: upload.fields.language === 'ko' ? 'ko' : 'en',
     };
-    if (isDraining()) throw new ServerDrainingError();
-  const { data, error } = await supabase.from('workflow_job').insert({
+    // No drain check from here on: the audio and its file row are already stored, so a 503
+    // would orphan them and the client's retry would upload a duplicate. The queued row is
+    // durable; during a drain processSummarizeJob does not start it and the next instance's
+    // sweep picks it up.
+    const { data, error } = await supabase.from('workflow_job').insert({
       user_id: tokenUserId,
       note_id: noteId,
       type: 'summarize_audio',
