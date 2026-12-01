@@ -10,7 +10,7 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = 'synthetic-service-role';
 process.env.GEMINI_API_KEY = 'synthetic-gemini';
 process.env.ASSEMBLYAI_API_KEY = 'synthetic-assembly';
 
-interface JournalEvent { event: string; status?: string; postprocessingPending?: boolean; postprocessingStatus?: string; fenced?: boolean; durableLease?: boolean }
+interface JournalEvent { event: string; status?: string; postprocessingPending?: boolean; postprocessingStatus?: string; fenced?: boolean; durableLease?: boolean; parked?: boolean }
 async function signalScenario(t: { after: (fn: () => void) => void }, mode: 'processing' | 'completed', signal: 'SIGTERM' | 'SIGKILL') {
   const workflow = fileURLToPath(new URL('../', import.meta.url));
   const child = spawn(process.execPath, ['--import', 'tsx', '--import', './src/test-setup.ts', 'src/test-support/signal-child.ts', mode], {
@@ -31,6 +31,7 @@ async function signalScenario(t: { after: (fn: () => void) => void }, mode: 'pro
     child.once('exit', () => reject(new Error('Signal fixture exited before ready: ' + diagnostics)));
     child.once('error', reject);
   });
+  assert.equal(ready.parked, true, `the fixture run reached the ${mode} point before the signal`);
   assert.equal(ready.status, mode === 'completed' ? 'completed' : 'processing');
   child.kill(signal);
   return { ready, journal, exit: await exited };
@@ -45,19 +46,26 @@ test('S12: startup installs a SIGTERM drain handler', { timeout: 20000 }, async 
   assert.equal(process.listenerCount('SIGTERM'), before + 1);
 });
 
-test('S12: SIGTERM during processing exits cleanly after a fenced nonterminal handoff', { timeout: 20000 }, async (t) => {
+// On Windows, child.kill('SIGTERM') ends the process unconditionally (no handler runs), so
+// these two cases can only be observed on POSIX; CI (Linux) runs them.
+const SIGTERM_UNSUPPORTED = process.platform === 'win32';
+
+test('S12: SIGTERM during processing exits cleanly after a fenced nonterminal handoff', { timeout: 20000, skip: SIGTERM_UNSUPPORTED }, async (t) => {
   const result = await signalScenario(t, 'processing', 'SIGTERM');
   assert.equal(result.exit.code, 0, 'the existing process dies from SIGTERM without draining');
   assert.ok(result.journal.some((event) => event.status === 'queued' && event.fenced), 'shutdown hands off processing with the execution fence');
   assert.ok(!result.journal.some((event) => event.status === 'failed'), 'shutdown never fails the recording');
 });
 
-test('S12: SIGTERM after completed preserves success and records unfinished enrichment separately', { timeout: 20000 }, async (t) => {
+test('S12: SIGTERM after completed preserves success and records unfinished enrichment separately', { timeout: 20000, skip: SIGTERM_UNSUPPORTED }, async (t) => {
   const result = await signalScenario(t, 'completed', 'SIGTERM');
   assert.equal(result.ready.postprocessingPending, true);
   assert.ok(result.journal.some((event) => event.status === 'completed'), 'completed was durable before shutdown');
   assert.ok(!result.journal.some((event) => event.status === 'failed'), 'shutdown never fails the recording');
-  assert.ok(result.journal.some((event) => event.postprocessingStatus === 'pending'), 'in-memory enrichment has no durable pending marker yet');
+  // Not a value the fixture writes itself: SQL turns completed into postprocessing 'pending'
+  // (PGlite tests), and the app must leave it there by never marking the interrupted
+  // enrichment done.
+  assert.ok(!result.journal.some((event) => event.event === 'postprocessing-done'), 'interrupted enrichment is never marked done');
   assert.equal(result.exit.code, 0);
 });
 
