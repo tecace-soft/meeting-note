@@ -154,6 +154,10 @@ $$;
 
 -- Lock the job, verify its live lease and identity, then mutate note in this transaction.
 -- Explicit columns preserve defaults of unrelated note columns on first insert.
+-- The JSON columns are read through ::jsonb (a no-op on jsonb), so a note table whose
+-- diarization or translation columns are json instead of jsonb works the same way: the
+-- coalesce and the diarization comparison still compare jsonb values, and the write back
+-- uses PostgreSQL's assignment cast. See the 1-0 type check in S12_MIGRATION_CHECKS.md.
 create or replace function public.workflow_job_persist_note(
   p_job_id uuid, p_owner text, p_generation integer, p_note jsonb, p_mode text
 ) returns boolean language plpgsql volatile security invoker set search_path = '' as $$
@@ -180,9 +184,9 @@ begin
     v_note := jsonb_populate_record(null::public.note,p_note);
     insert into public.note(id,user_id,user_name,transcription,transcription_language,transcription_translations,
       summary,summary_translations,audio_file,name,tags,diarization,diarization_translations,meeting_at,audio_file_id,duration_seconds)
-    values(v_note.id,v_note.user_id,v_note.user_name,v_note.transcription,v_note.transcription_language,coalesce(v_note.transcription_translations,'{}'::jsonb),
-      v_note.summary,coalesce(v_note.summary_translations,'{}'::jsonb),v_note.audio_file,v_note.name,v_note.tags,v_note.diarization,
-      coalesce(v_note.diarization_translations,'{}'::jsonb),v_note.meeting_at,v_note.audio_file_id,v_note.duration_seconds)
+    values(v_note.id,v_note.user_id,v_note.user_name,v_note.transcription,v_note.transcription_language,coalesce(v_note.transcription_translations::jsonb,'{}'::jsonb),
+      v_note.summary,coalesce(v_note.summary_translations::jsonb,'{}'::jsonb),v_note.audio_file,v_note.name,v_note.tags,v_note.diarization,
+      coalesce(v_note.diarization_translations::jsonb,'{}'::jsonb),v_note.meeting_at,v_note.audio_file_id,v_note.duration_seconds)
     on conflict(id) do nothing;
     select * into v_existing from public.note n where n.id=v_job.note_id for update;
     return found and v_existing.user_id is not distinct from v_job.user_id;
@@ -192,7 +196,7 @@ begin
   end if;
   update public.note n set diarization=p_note->'diarization'
     where n.id=v_job.note_id and n.user_id=v_job.user_id
-      and n.diarization is not distinct from p_note->'diarization_before';
+      and n.diarization::jsonb is not distinct from (p_note->'diarization_before');
   return found;
 end;
 $$;

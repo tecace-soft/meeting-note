@@ -510,16 +510,28 @@ test('S12 SQL: SIGKILL recovery reopens durable state and rejects the dead gener
   assert.equal((await db.query('select id from public.note')).rows.length, 1, 'restart converges to one note');
 });
 
+// The operator document's SQL blocks in order: the 1-0 type check, PRE, then POST.
+const operatorQueries = (document: string) => [...document.matchAll(/```sql\n([\s\S]*?)```/g)].map((match) => match[1]!);
+// What the 1-0 type check answers for the synthetic note fixture (all allowed values).
+const FIXTURE_NOTE_TYPES = {
+  id: 'text notnull', user_id: 'text', user_name: 'text', transcription: 'text', transcription_language: 'text',
+  transcription_translations: 'jsonb', summary: 'text', summary_translations: 'jsonb', audio_file: 'text', name: 'text',
+  tags: '_text', diarization: 'jsonb', diarization_translations: 'jsonb', meeting_at: 'timestamptz', audio_file_id: 'uuid',
+  duration_seconds: 'float8',
+};
+
 test('S12: operator PRE/POST documents execute as single aggregate queries', { timeout: 120000 }, async (t) => {
   const db = await database({ s10: true });
   t.after(() => db.close());
   const document = await sql('docs/refactor/S12_MIGRATION_CHECKS.md');
-  const queries = [...document.matchAll(/```sql\n([\s\S]*?)```/g)].map((match) => match[1]!);
-  assert.equal(queries.length, 2, 'one PRE and one POST query');
-  const pre = (await db.query<{ s12_pre: Record<string, unknown> }>(queries[0]!)).rows[0]!.s12_pre;
+  const queries = operatorQueries(document);
+  assert.equal(queries.length, 3, 'one 1-0 type check, one PRE and one POST query');
+  const types = (await db.query<{ note_cols: Record<string, string> }>(queries[0]!)).rows[0]!.note_cols;
+  assert.deepEqual(types, FIXTURE_NOTE_TYPES, 'the 1-0 type check reports every RPC column with type, NOT NULL and default');
+  const pre = (await db.query<{ s12_pre: Record<string, unknown> }>(queries[1]!)).rows[0]!.s12_pre;
   assert.deepEqual(pre, { missing_columns: [], active_jobs: 0, recent_completed: 0, active_null_or_foreign_note_owners: 0 });
   await db.exec(await sql(S12));
-  const post = (await db.query<{ s12_post: Record<string, unknown> }>(queries[1]!)).rows[0]!.s12_post;
+  const post = (await db.query<{ s12_post: Record<string, unknown> }>(queries[2]!)).rows[0]!.s12_post;
   assert.deepEqual(post, { schema_ok: true, functions_ok: true, grants_ok: true, strict_note_ownership: true,
     pending_enrichment: 0, invalid_postprocessing_states: 0, active_jobs: 0 });
 });
@@ -553,7 +565,7 @@ test('S12 applies after the 2026-11 hardening migration in production order and 
   await db.exec(HARDENING_STUBS);
   await db.exec(await sql(HARDENING));
   const document = await sql('docs/refactor/S12_MIGRATION_CHECKS.md');
-  const [preQuery, postQuery] = [...document.matchAll(/```sql\n([\s\S]*?)```/g)].map((match) => match[1]!);
+  const [, preQuery, postQuery] = operatorQueries(document);
   const pre = (await db.query<{ s12_pre: Record<string, unknown> }>(preQuery!)).rows[0]!.s12_pre;
   assert.deepEqual(pre, { missing_columns: [], active_jobs: 0, recent_completed: 0, active_null_or_foreign_note_owners: 0 });
   const migration = await sql(S12);
@@ -601,4 +613,40 @@ test('S12 SQL: the lease store classifies a real RPC payload error as rejected a
   // Another user's note: the RPC answers false (the caller then reads the owner).
   assert.deepEqual(await service(() => store.persistNote(execution, { ...note, user_id: 'someone-else' }, 'insert')), { outcome: 'lost' });
   assert.deepEqual(await service(() => store.persistNote(execution, note, 'insert')), { outcome: 'ok' });
+});
+
+// A note table whose diarization and translation columns are json, not jsonb: the RPC reads
+// them through ::jsonb, so the first insert, the manual-edit guard and the speaker write keep
+// working without weakening the comparison.
+test('S12 SQL: the note RPC works the same on json diarization and translation columns', { timeout: 120000 }, async (t) => {
+  const db = await database({ s10: true });
+  t.after(() => db.close());
+  await db.exec(`alter table public.note
+    alter column diarization type json using diarization::json,
+    alter column transcription_translations type json using transcription_translations::json,
+    alter column summary_translations type json using summary_translations::json,
+    alter column diarization_translations type json using diarization_translations::json`);
+  const types = (await db.query<{ note_cols: Record<string, string> }>(operatorQueries(await sql('docs/refactor/S12_MIGRATION_CHECKS.md'))[0]!)).rows[0]!.note_cols;
+  assert.deepEqual([types.diarization, types.transcription_translations], ['json', 'json'], 'the 1-0 check shows the json columns');
+  await db.exec(await sql(S12));
+  const rpc = pgliteRpc(db);
+  const service = <T>(run: () => PromiseLike<T>) => asRole(db, 'service_role', run);
+  const id = await insertJob(db, { noteId: 'json-note' });
+  assert.equal((await service(() => createJobLeaseStore(rpc, 'owner').claim(id, 'start'))).kind, 'claimed');
+  const fence = { p_job_id: id, p_owner: 'owner', p_generation: 1 };
+  const segments = [{ speaker: 'Speaker A', text: 'Hi', start: 0, end: 1 }];
+  const insert = await service(() => rpc('workflow_job_persist_note', { ...fence, p_mode: 'insert',
+    p_note: { id: 'json-note', user_id: 'fixture-user', summary: 'saved', diarization: segments, transcription_translations: null } }, 5000));
+  assert.deepEqual(insert, { data: true, error: null });
+  const saved = (await db.query<{ t: string; d: string }>("select transcription_translations::text as t, diarization::text as d from public.note where id='json-note'")).rows[0]!;
+  assert.deepEqual([JSON.parse(saved.t), JSON.parse(saved.d)], [{}, segments]);
+  await db.query("update public.workflow_job set status='completed', postprocessing_status='pending' where id=$1", [id]);
+  const named = segments.map((segment) => ({ ...segment, speaker: 'Andrew' }));
+  const stale = await service(() => rpc('workflow_job_persist_note', { ...fence, p_mode: 'diarization',
+    p_note: { id: 'json-note', user_id: 'fixture-user', diarization: named, diarization_before: [{ ...segments[0], text: 'edited' }] } }, 5000));
+  assert.deepEqual(stale, { data: false, error: null }, 'a manual edit still blocks the speaker write');
+  const written = await service(() => rpc('workflow_job_persist_note', { ...fence, p_mode: 'diarization',
+    p_note: { id: 'json-note', user_id: 'fixture-user', diarization: named, diarization_before: segments } }, 5000));
+  assert.deepEqual(written, { data: true, error: null });
+  assert.deepEqual(JSON.parse((await db.query<{ d: string }>("select diarization::text as d from public.note where id='json-note'")).rows[0]!.d), named);
 });

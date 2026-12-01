@@ -8,7 +8,10 @@ S10 마이그레이션이 이미 적용된 DB가 전제다.
 ## 적용 순서와 파일 이름 (2026-12-01)
 
 이 파일은 2026-10-29에 `20261029180000`으로 작성됐고, main 병합 때 `20261201120000`으로 이름만 바꿨다.
-SQL 내용은 바뀌지 않았다.
+이름을 바꿀 때 SQL 내용은 바뀌지 않았다.
+같은 날 리뷰 반영으로 두 가지를 더했다.
+파일 끝에 S10처럼 `notify pgrst, 'reload schema';`를 붙여 적용 직후 새 RPC가 PGRST202 없이 응답하게 했다.
+note RPC가 JSON 열을 `::jsonb`로 읽게 해 diarization이나 번역 열이 json이어도 같은 비교와 저장이 되게 했다.
 운영 적용 순서는 S10(`20261026120000`), 2026-11 보안 강화(`20261107120000`, 이미 적용됨), 그다음 S12다.
 파일 순서를 실제 적용 순서와 맞춰, supabase CLI가 원격의 마지막 마이그레이션보다 이른 미적용 파일을 만나 `db push`를 거부하거나 `--include-all`을 요구하는 일을 없앴다.
 S12는 S10에만 의존한다.
@@ -20,17 +23,52 @@ PGlite 테스트가 S10, 보안 강화, S12 순서로 실제 파일을 적용하
 ## 배포 순서와 판정
 
 1. 테스터가 녹음이나 요약을 시작하지 않는 배포 시간을 Andrew가 정한다.
-2. 아래 PRE 쿼리 하나를 실행하고 한 결과에서 모든 항목을 확인한다.
-3. missing_columns가 빈 배열이고 active_jobs와 recent_completed가 모두 0일 때만 진행한다.
-4. active_null_or_foreign_note_owners가 0이 아니면 자동 수정하지 않고 소유권 확인을 위해 배포를 보류한다.
-5. Andrew가 마이그레이션 파일 전체를 SQL Editor에서 적용한다.
-6. POST 쿼리 하나를 실행하고 schema_ok, functions_ok, grants_ok, strict_note_ownership이 모두 true인지 확인한다.
-7. CI와 리뷰 후 Andrew가 서버 PR을 머지하고 Render 배포의 `/version`을 확인한다.
-8. `/ready`가 200인지 확인하고 실제 작업 한 건과 30분을 관찰한다.
+2. 1-0 타입 점검 쿼리를 실행하고 아래 기대값과 비교한다. 차단 항목이 하나라도 있으면 진행하지 않는다.
+3. 아래 PRE 쿼리 하나를 실행하고 한 결과에서 모든 항목을 확인한다.
+4. missing_columns가 빈 배열이고 active_jobs와 recent_completed가 모두 0일 때만 진행한다.
+5. active_null_or_foreign_note_owners가 0이 아니면 자동 수정하지 않고 소유권 확인을 위해 배포를 보류한다.
+6. Andrew가 마이그레이션 파일 전체를 SQL Editor에서 적용한다.
+7. POST 쿼리 하나를 실행하고 schema_ok, functions_ok, grants_ok, strict_note_ownership이 모두 true인지 확인한다.
+8. CI와 리뷰 후 Andrew가 서버 PR을 머지하고 Render 배포의 `/version`을 확인한다.
+9. `/ready`가 200인지 확인하고 실제 작업 한 건과 30분을 관찰한다.
+
+서버는 마이그레이션 뒤에 배포한다.
+S12 서버는 note 저장 RPC가 없으면(PGRST202) 결정적 오류로 보고 작업을 바로 실패시키며, unfenced 저장으로 돌아가지 않는다.
 
 최근 30분 completed 확인은 메모리 후처리가 아직 실행 중일 수 있는 배포 전 코드를 보호하기 위한 보수적인 배포 조건이다.
 점검은 개수와 스키마만 반환하며 request, result, 녹음 주소, 토큰, 사용자 식별자를 조회 결과에 포함하지 않는다.
-PRE나 POST가 오류를 내거나 조건에 맞지 않으면 진행하지 않는다.
+1-0, PRE, POST 중 하나라도 오류를 내거나 조건에 맞지 않으면 진행하지 않는다.
+
+## 1-0 타입 점검
+
+PRE보다 먼저 실행하는 읽기 전용 쿼리다.
+note 저장 RPC가 쓰는 열의 실제 타입, NOT NULL, 기본값 유무를 한 결과로 보여 준다.
+
+```sql
+select jsonb_object_agg(column_name, udt_name||case when is_nullable='NO' then ' notnull' else '' end||case when column_default is not null then ' default' else '' end) as note_cols
+from information_schema.columns where table_schema='public' and table_name='note'
+  and column_name in ('id','user_id','user_name','transcription','transcription_language','transcription_translations','summary','summary_translations','audio_file','name','tags','diarization','diarization_translations','meeting_at','audio_file_id','duration_seconds');
+```
+
+기대값은 아래와 같다.
+열 16개가 모두 결과에 있어야 하며, 빠진 열은 PRE의 missing_columns와 같은 차단 항목이다.
+
+| 열 | 허용 | 차단 |
+| --- | --- | --- |
+| id | `text notnull` (기본키) | text가 아닌 타입. RPC가 `workflow_job.note_id`(text)와 비교한다. |
+| user_id | `text` (notnull 여부 무관) | text가 아닌 타입. RPC가 `workflow_job.user_id`(text)와 비교한다. |
+| user_name, transcription, summary, name, audio_file | `text` 또는 `varchar` (NOT NULL 허용, 서버가 늘 문자열을 보낸다) | text 계열이 아닌 타입 |
+| transcription_language | `text` | NOT NULL. 언어를 모르면 null로 저장한다. |
+| transcription_translations, summary_translations, diarization_translations | `jsonb notnull default` 또는 `jsonb` | json/jsonb가 아닌 타입. `json`은 RPC가 `::jsonb`로 읽으므로 허용한다. RPC가 null을 `'{}'`로 바꾸므로 NOT NULL도 허용한다. |
+| diarization | `jsonb` 또는 `json` | json/jsonb가 아닌 타입. 후처리 저장의 `n.diarization::jsonb is not distinct from (p_note->'diarization_before')`가 jsonb 비교를 한다. |
+| tags | `_text` (text[]) 또는 `jsonb` | 그 밖의 타입. RPC는 `jsonb_populate_record`로 JSON 배열을 열 타입으로 바꾼다. |
+| meeting_at | `timestamptz` | NOT NULL. 시작 시각을 모르면 null이다. |
+| audio_file_id | `uuid` | NOT NULL. 파일 행이 없는 녹음이 있다. |
+| duration_seconds | `float8` 또는 `numeric` | NOT NULL. 길이를 모르면 null이다. |
+
+이 목록 밖의 note 열에 기본값 없는 NOT NULL이 있으면 첫 저장이 23502로 실패한다.
+그 경우 서버는 결정적 오류로 작업을 한 번 실패시키고 incident를 남기므로 녹음은 남지만 요약은 저장되지 않는다.
+의심되면 같은 information_schema에서 `is_nullable='NO' and column_default is null`인 note 열을 따로 확인한다.
 
 ## PRE
 
