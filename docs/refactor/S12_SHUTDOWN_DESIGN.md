@@ -93,3 +93,28 @@ S12의 fence와 DEC-0027의 소유권 검사가 함께 성립하도록 아래처
   자체 실행 lease와 멱등성(mn_extraction_runs)이 있고, 저장된 note 소유자 기준으로만 쓰며, 재실행 경로(run_decision_backfill)가 따로 있다.
   종료 취소나 실행권 상실 뒤에는 시작하지 않고, job 사용자가 소유하지 않은 note는 건너뛴다.
 
+## 리뷰 반영 (2026-12-01)
+
+PR #69 독립 리뷰의 지적을 머지 전에 반영했다(Andrew 결정 2026-12-01).
+
+- note 저장 RPC의 결정적 오류(SQLSTATE 22, 23, 42 계열, PGRST202/PGRST204, 권한 거부, 마이그레이션 없음)는 fence로 job을 한 번 실패시키고 incident를 남긴다.
+  사용자에게는 언어별 안내 문구를 보인다.
+  timeout, 네트워크 오류, 5xx와 재시도 가능한 SQLSTATE, 자기 note에 대한 false만 실행권 상실로 미룬다.
+  unfenced 저장으로 돌아가지 않는다.
+- fence 저장이 성공한 뒤의 소유자 재확인 읽기가 실패하면 job을 실패시키지 않고 미룬다. 소유자 읽기에는 각각 15초 제한이 있다.
+- Android 업로드가 끝난 뒤에는 종료 중에도 job 행을 넣고 202를 돌려준다. 업로드 전에는 503으로 거부한다.
+- 종료 시 worker 중지 함수 하나가 예외를 던져도 나머지 중지와 20초 deadline은 그대로 진행한다.
+- 마이그레이션 끝에 PostgREST schema reload를 넣었고, note RPC는 json 열도 jsonb로 읽어 비교한다.
+  적용 전 1-0 타입 점검은 S12_MIGRATION_CHECKS.md에 있다.
+
+## 다음 PR로 넘긴 일
+
+Andrew가 2026-12-01 다음 PR 범위로 승인했다.
+이번 PR에는 넣지 않는다.
+
+1. postprocessing_status가 pending으로 남은 completed job의 후처리 자동 재개.
+   memory, speaker, insight와 함께 decision graph도 다시 실행 대상에 넣는다.
+2. 종료 중 실행권을 정상 반납(release)한 job이 다음 claim에서 실행 횟수(attempt)를 쓰지 않게 한다.
+   지금은 반납 뒤 재개가 attempt 하나를 쓴다.
+   claim 상한 10이 반복 루프를 계속 막는다.
+
