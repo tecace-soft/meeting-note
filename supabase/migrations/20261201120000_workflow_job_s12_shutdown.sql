@@ -3,6 +3,7 @@
 -- Apply order: after S10 (20261026120000) and the 2026-11 hardening (20261107120000).
 -- It depends only on S10 and touches no object of the hardening or decision-graph files;
 -- the timestamp (written 2026-10-29, renamed 2026-12-01) follows that apply order.
+-- Ends with a PostgREST schema reload (as S10 does) so the new RPCs answer at once.
 -- No recording, request, transcript marker or checkpoint is deleted.
 begin;
 alter table public.workflow_job
@@ -258,3 +259,6 @@ grant execute on function public.workflow_job_persist_note(uuid, text, integer, 
 revoke all on function public.workflow_job_postprocessing_done(uuid, text, integer) from public, anon, authenticated;
 grant execute on function public.workflow_job_postprocessing_done(uuid, text, integer) to service_role;
 commit;
+
+-- Make PostgREST see the new column and RPCs immediately.
+notify pgrst, 'reload schema';
