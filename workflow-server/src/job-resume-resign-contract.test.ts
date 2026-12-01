@@ -166,7 +166,9 @@ async function harness(t: test.TestContext) {
       return Response.json(method === 'GET' ? [] : null);
     }
     if (url.hostname === 'supabase.invalid' && url.pathname === '/rest/v1/workflow_transcript_checkpoint' && method === 'GET') return Response.json(null);
-    if (url.hostname === 'supabase.invalid' && url.pathname === '/rest/v1/note' && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.')) return Response.json(null);
+    // No persisted note at the sweep check (select=*); the owner read-back after the run's own
+    // upsert (select=user_id) falls through to the fixture, which answers with the job user.
+    if (url.hostname === 'supabase.invalid' && url.pathname === '/rest/v1/note' && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.') && url.searchParams.get('select') !== 'user_id') return Response.json(null);
     return fixtureFetch(input, init);
   });
   t.after(async () => {

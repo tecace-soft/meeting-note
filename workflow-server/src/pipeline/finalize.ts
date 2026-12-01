@@ -9,6 +9,8 @@ import { supabase } from '../db/supabaseClient.js';
 import { formatTranscriptText, type TranscriptSegment } from '../parsers.js';
 import { extractAndStoreInsight, foldNoteIntoMemory } from '../memory.js';
 import { buildSpeakerContextFromSegments } from './speakerContext.js';
+import { runDecisionExtraction } from '../decisions/job.js';
+import { runDecisionLinking } from '../decisions/link.js';
 import type { SummarizeAudioInput } from './types.js';
 
 // Post-summary enrichment that does NOT change the returned summary: fold the note
@@ -19,6 +21,8 @@ import type { SummarizeAudioInput } from './types.js';
 // caller can await or fire-and-forget it without risk of an unhandled rejection.
 export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: TranscriptSegment[], execution?: JobExecution): Promise<boolean> {
   let complete = true;
+  // A fenced step that lost its lease stops every later write of this execution.
+  let leaseLost = false;
   try {
     assertExecutionActive();
     const writeEnrichment = execution ? fencedEnrichmentWriter(execution) : undefined;
@@ -42,6 +46,7 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
       console.log(`Memory fold note=${input.noteId} items=${fold.memoryItemCount} insight=${fold.insightWritten} skipped=${fold.skipped}`);
     } catch (memoryError) {
       complete = false;
+      if (memoryError instanceof JobLeaseLostError) leaseLost = true;
       console.warn(`Memory fold failed for note ${input.noteId}:`, memoryError);
     }
 
@@ -58,7 +63,34 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
       });
     } catch (identifyError) {
       complete = false;
+      if (identifyError instanceof JobLeaseLostError) leaseLost = true;
       console.warn(`Auto speaker identify failed for note ${input.noteId}:`, identifyError);
+    }
+
+    // Decision Graph Job A (docs/decision-graph.md). Feature-flagged, off by default. Runs last
+    // so it sees any speaker names applied above; reads the note from the DB itself.
+    // Not lease-fenced: it has its own run lease and idempotency (mn_extraction_runs), writes
+    // only under the stored note's owner, and its completion is tracked there (with
+    // run_decision_backfill as the re-run path), not in postprocessing_status. It follows the
+    // same stop rules as the fenced steps: nothing new once this execution is cancelled by a
+    // drain or its lease is known lost, and it skips a note the job user does not own.
+    if (env.decisionGraphEnabled && !leaseLost && !execution?.lost) {
+      assertExecutionActive();
+      const outcome = await runDecisionExtraction({
+        supabase,
+        apiKey: env.geminiApiKey,
+        noteId: input.noteId,
+        ownerId: input.userId,
+        model: env.decisionGraphModel,
+        // The recorder's own zone when the client sent one; the note-name prefix wins anyway.
+        timeZone: typeof input.userTimeZone === 'string' && input.userTimeZone.trim() ? input.userTimeZone.trim() : env.decisionGraphTimeZone,
+      });
+      console.log(`[decision-graph] note=${input.noteId} ${outcome.status}${'reason' in outcome ? ` (${outcome.reason})` : ''}`);
+      // Job B: link this note's decisions to the owner's earlier ones (M2).
+      if (outcome.status === 'done') {
+        const linked = await runDecisionLinking({ supabase, apiKey: env.geminiApiKey, noteId: input.noteId, model: env.decisionGraphModel });
+        console.log(`[decision-graph] link note=${input.noteId} ${linked.status}${linked.status === 'done' ? ` inserted=${linked.inserted} superseded=${linked.superseded}` : ` (${linked.reason})`}`);
+      }
     }
   } catch (finalizeError) {
     complete = false;
@@ -123,12 +155,17 @@ async function applyNamedSpeakers(
   });
   assertExecutionActive();
   if (execution) {
+    // Fenced (S12): the RPC writes only under this job's live lease, only to the job owner's
+    // note and only when the diarization is still the one we read (no manual edit lost).
     const outcome = execution.lost ? 'lost' : await jobLeases.persistNote(execution, {
       id: noteId, user_id: userId, diarization: namedSegments, diarization_before: segments,
     }, 'diarization');
     if (outcome !== 'ok') throw new JobLeaseLostError(execution.jobId, execution.generation, 'speaker enrichment');
   }
-  const { error: updateError } = execution ? { error: null } : await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId);
+  // Unfenced fallback (synchronous route, pre-S10 job): scoped to the owner (DEC-0027).
+  const { error: updateError } = execution
+    ? { error: null }
+    : await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId).eq('user_id', userId);
   if (updateError) {
     console.warn(`Diarization update failed for note ${noteId}: ${updateError.message}`);
     return;

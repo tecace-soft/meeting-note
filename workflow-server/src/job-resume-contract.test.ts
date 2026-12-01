@@ -44,7 +44,9 @@ const parseJson = (body: unknown) => {
 const isTable = (url: URL, table: string) => url.hostname === 'supabase.invalid' && url.pathname === `/rest/v1/${table}`;
 const isRpc = (url: URL, name: string) => url.hostname === 'supabase.invalid' && url.pathname === `/rest/v1/rpc/${name}`;
 const noCheckpoint: Override = (url, method) => (isTable(url, 'workflow_transcript_checkpoint') && method === 'GET' ? Response.json(null) : undefined);
-const noNote: Override = (url, method) => (isTable(url, 'note') && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.') ? Response.json(null) : undefined);
+// No note exists when the sweep checks (select=*); the owner read-back after the run's own
+// note upsert (select=user_id) still sees the job user's note from the shared fixture.
+const noNote: Override = (url, method) => (isTable(url, 'note') && method === 'GET' && url.searchParams.get('id')?.startsWith('eq.') && url.searchParams.get('select') !== 'user_id' ? Response.json(null) : undefined);
 
 // The shared offline fixture with the S10 RPCs emulated (state.s10Schema), plus overrides.
 async function fixture(t: test.TestContext, ...overrides: Override[]): Promise<Fixture> {
@@ -542,11 +544,25 @@ test('resume converges to completed from a persisted note of the same user; a lo
   assert.equal(rpcCalls(f, 'workflow_job_write').length, 0, 'unknown note state: neither rerun nor fail');
   assert.equal(rpcCalls(f, 'workflow_job_begin_execution').length, 0, 'a note lookup deferral uses no execution attempt');
   f.reset(); noteMode = 'foreign';
-  assert.equal(await recoverAndSettle(f, claimRow({ jobId: 'foreign-note-job' })), 'deferred', 'another user\'s note never completes this job');
+  // Terminal without a rerun (DEC-0027 F3 inside S12): the claim fails the job with the
+  // ownership message under its fence, pays for nothing and enriches nothing.
+  assert.equal(await recoverAndSettle(f, claimRow({ jobId: 'foreign-note-job' })), 'failed', 'another user\'s note never completes this job');
+  const foreign = terminal(f, 'foreign-note-job')!;
+  assert.deepEqual([foreign.status, foreign.error], ['failed', 'This note belongs to another user.']);
+  assert.equal(rpcCalls(f, 'workflow_job_begin_execution').length, 0, 'a foreign note does not pay for a rerun');
+  assert.equal(rpcCalls(f, 'workflow_job_load_request').length, 0, 'a foreign note never loads the stored request');
+  assert.ok(!f.state.calls.some((c) => c.url.hostname === 'api.assemblyai.com'), 'no transcription is paid for a foreign note');
+  await until(() => f.state.calls.some((c) => isTable(c.url, 'feedback_issues')), 'the ownership incident');
+  assert.ok(!completedJobResults.has('foreign-note-job'), 'nothing cached for the foreign note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'user_memory') && c.method !== 'GET'), 'no memory fold for the foreign note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note_insight')), 'no insight for the foreign note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note') && c.method !== 'GET'), 'the foreign note is never written');
   completedJobResults.delete('foreign-note-job');
   f.reset(); noteMode = 'null';
-  assert.equal(await recoverAndSettle(f, claimRow({ jobId: 'null-owner-job' })), 'deferred');
-  assert.equal(rpcCalls(f, 'workflow_job_write').length, 0, 'null owner never completes another user job');
+  // A note without an owner is not the job user's either (the same rule as the post-save check).
+  assert.equal(await recoverAndSettle(f, claimRow({ jobId: 'null-owner-job' })), 'failed');
+  const nullOwner = terminal(f, 'null-owner-job')!;
+  assert.deepEqual([nullOwner.status, nullOwner.error], ['failed', 'This note belongs to another user.'], 'null owner never completes another user job');
   assert.equal(rpcCalls(f, 'workflow_job_begin_execution').length, 0, 'unknown ownership does not pay for a rerun');
 });
 
@@ -675,4 +691,26 @@ test('S12: a lost or unavailable atomic note RPC never falls back to an unfenced
     assert.ok(!f.state.calls.slice(persistedAt + 1).some((c) => isTable(c.url, 'user_memory') || isRpc(c.url, 'workflow_job_write_enrichment')),
       'enrichment does not run after an unconfirmed insert; the earlier memory context read is allowed');
   }
+});
+
+test('S12 with DEC-0027: a fenced insert refused for another user\'s note fails the job once, under the fence, with an incident', { timeout: 10000 }, async (t) => {
+  t.mock.method(console, 'log', () => undefined);
+  t.mock.method(console, 'warn', () => undefined);
+  const f = await fixture(t, (url) => (isRpc(url, 'workflow_job_persist_note') ? Response.json(false) : undefined));
+  for (const owner of [OTHER, null]) {
+    f.reset(); f.state.noteOwner = owner as string;
+    await processSummarizeJob('foreign-fenced-insert', input());
+    const failed = terminal(f, 'foreign-fenced-insert');
+    assert.deepEqual([failed?.status, failed?.error], ['failed', 'This note belongs to another user.'], `owner ${String(owner)}`);
+    const failure = rpcCalls(f, 'workflow_job_write').find((c) => (c.body.p_patch as Record<string, unknown>).status === 'failed')!;
+    assert.deepEqual([failure.body.p_owner, failure.body.p_generation], [JOB_INSTANCE_ID, 1], 'the failure is written under the held fence');
+    assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note') && c.method !== 'GET'), 'the foreign note is never written');
+    assert.ok(!f.state.calls.some((c) => isRpc(c.url, 'workflow_job_write_enrichment') || isRpc(c.url, 'workflow_job_postprocessing_done')), 'no enrichment');
+    assert.ok(!completedJobResults.has('foreign-fenced-insert'), 'nothing cached');
+    await until(() => f.state.calls.some((c) => isTable(c.url, 'feedback_issues')), 'the ownership incident');
+  }
+  // The same refusal for the job user's own note (another execution saved it) stays a lost lease.
+  f.reset(); f.state.noteOwner = USER;
+  await processSummarizeJob('own-fenced-insert', input());
+  assert.equal(terminal(f, 'own-fenced-insert'), undefined, 'a refused insert of an own note neither fails nor completes');
 });

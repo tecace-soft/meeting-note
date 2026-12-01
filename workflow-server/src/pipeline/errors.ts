@@ -13,6 +13,22 @@ export class NoSpeechDetectedError extends HttpError {
   }
 }
 
+// Thrown after the idempotent note upsert when the saved note belongs to someone other than
+// the job user. The upsert ignores duplicates, so a job whose client-chosen noteId is another
+// user's note "succeeds" without writing anything; the routes refuse such a noteId up front,
+// but jobs queued before that check (S10 resume, orphan sweep) never pass through it. This is
+// terminal, never retried: rerunning cannot change who owns the note. 403 for the direct
+// (non-job) summarize endpoint; the same text is the user-visible job error.
+export const NOTE_OWNERSHIP_CONFLICT_MESSAGE = 'This note belongs to another user.';
+export class NoteOwnershipConflictError extends HttpError {
+  readonly noteId: string;
+  constructor(noteId: string) {
+    super(403, NOTE_OWNERSHIP_CONFLICT_MESSAGE);
+    this.name = 'NoteOwnershipConflictError';
+    this.noteId = noteId;
+  }
+}
+
 // User-facing message for a no-speech recording, in the selected summary
 // language. Shown verbatim to the user (mobile processing screen, web job
 // poll), so it must read as guidance, never as an internal error string.

@@ -13,6 +13,7 @@ import { raiseIncident } from '../ops/incidents.js';
 import type { TranscriptSegment } from '../parsers.js';
 import type { SummarizeAudioInput, SummarizeAudioRequest, SummarizeAudioResult } from '../pipeline/types.js';
 import { parseSummarizeInput } from '../pipeline/inputs.js';
+import { NoteOwnershipConflictError } from '../pipeline/errors.js';
 import { createAudioSignedUrl } from '../pipeline/androidUpload.js';
 import { updateWorkflowJob, ORPHANED_JOB_THRESHOLD_MS } from './store.js';
 import {
@@ -248,8 +249,21 @@ async function recoverWithExecution(claim: JobClaim, execution: JobExecution): P
         return written ? 'completed' : 'deferred';
       }
       if (row) {
-        console.warn(`Note ownership does not match workflow job ${claim.jobId}; deferring without completing or overwriting it.`);
-        return 'deferred';
+        // The note belongs to another user (or has no owner). Terminal and never retried
+        // (DEC-0027 F3): rerunning cannot change who owns the note, so fail the job under this
+        // claim's fence with the ownership message and flag it, without paying for a rerun and
+        // without completing, overwriting or enriching the note. A failed write defers.
+        console.warn(`Workflow job ${claim.jobId} stopped: note ${claim.noteId} belongs to another user, so nothing was saved and enrichment is skipped.`);
+        const conflict = new NoteOwnershipConflictError(claim.noteId);
+        const outcome = await failClaimed(execution, conflict.message);
+        if (outcome === 'failed') {
+          void raiseIncident({
+            title: 'Summarize job named a note owned by another user',
+            error: conflict,
+            context: { jobId: claim.jobId, noteId: claim.noteId, userId: claim.userId },
+          });
+        }
+        return outcome;
       }
     }
     if (isDraining()) { await jobLeases.release(execution); return 'deferred'; }

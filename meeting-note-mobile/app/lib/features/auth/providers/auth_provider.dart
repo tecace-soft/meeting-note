@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/auth_token_store.dart';
 import '../data/microsoft_auth_models.dart';
 import '../data/microsoft_auth_service.dart';
+import '../data/mobile_supabase_session.dart';
 import '../data/supabase_token_service.dart';
 import '../../notes/data/notes_repository.dart';
 
@@ -18,6 +19,16 @@ final supabaseTokenServiceProvider = Provider<SupabaseTokenService>((ref) {
 
 final authControllerProvider =
     NotifierProvider<AuthController, AuthState>(AuthController.new);
+
+/// The signed-in user's canonical id: the Supabase session user, which is the
+/// id notes store in user_id (the repositories compare ownership with it too).
+/// Null while signed out. autoDispose: read when a screen starts watching it and
+/// dropped when none does, so a later sign-in as someone else is read fresh. It
+/// does not watch authControllerProvider, which would start a session restore
+/// (an MSAL call with a timeout) in any screen that only needs the id.
+final currentUserIdProvider = FutureProvider.autoDispose<String?>(
+  (ref) => MobileSupabaseSession.cachedUserId(),
+);
 
 class AuthState {
   const AuthState({

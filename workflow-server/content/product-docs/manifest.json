@@ -31,10 +31,10 @@
       "order": 2,
       "revision": "2026-10-20.1",
       "summary": "AI 에이전트가 Meeting Note와 작업하는 법: 문서를 먼저 읽고 명세에 맞춰 구현, MCP 툴 사용, 문서 발견 방법.",
-      "verified_body_hash": "c0167b57ce04d224cb4ea6b498bec088be57f2ca2995b1a7c2671053a89d59d1",
-      "verified_revision": "5ad3803de39fbcd760c6363fa3c78df98bfdad4b",
-      "verified_at": "2026-10-20",
-      "verified_by": "Andrew Yoo"
+      "verified_body_hash": "c35edffa13e6779f05f49d11f18ae3067bbc25c79944cd67548f6977ad24e2c3",
+      "verified_revision": "583940a336212d1677396e00664805df2b611ef8",
+      "verified_at": "2026-11-05",
+      "verified_by": "Claude (requested by Hans Lee)"
     },
     {
       "slug": "architecture",
@@ -203,9 +203,9 @@
         "workflow-server/src/mcp/server.ts"
       ],
       "generated": true,
-      "verified_body_hash": "8ee598654e67638eabf6bc60111d2f903a804c79c5e1d4fefa78f7cd3dd13217",
-      "verified_revision": "5ad3803de39fbcd760c6363fa3c78df98bfdad4b",
-      "verified_at": "2026-10-20",
+      "verified_body_hash": "4d0f97c7c4a4d6871b5e1253427bb846f3ccdbe17127d1c77524c7ab011c38f2",
+      "verified_revision": "583940a336212d1677396e00664805df2b611ef8",
+      "verified_at": "2026-11-05",
       "verified_by": "docs:generate (generated)"
     },
     {
@@ -233,9 +233,9 @@
       "order": 1,
       "revision": "2026-10-20.1",
       "summary": "main 커밋 히스토리 다이제스트와 서비스별 버전 추적 방식.",
-      "verified_body_hash": "1d1c4549520b0cffc3f7311667029ef8db64b0a29cf0af7ee820e3c17c278717",
-      "verified_revision": "5ad3803de39fbcd760c6363fa3c78df98bfdad4b",
-      "verified_at": "2026-10-20",
+      "verified_body_hash": "46b3ceaa20bdeda13990c42ec3231e1d65561ac11bc65d1afc185e4f55641562",
+      "verified_revision": "38819db829fd35014f8fde2e3be25f9b2725b556",
+      "verified_at": "2026-11-30",
       "verified_by": "Andrew Yoo"
     }
   ]

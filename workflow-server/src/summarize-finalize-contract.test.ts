@@ -24,6 +24,7 @@ const {
   parseAttachmentSection, fallbackAttachmentSection, generateAttachmentSummarySection,
 } = await import('./pipeline/attachments.js');
 const { inferMeetingStartAt, insertNote, runSummarizeAudio } = await import('./pipeline/summarize.js');
+const { NoteOwnershipConflictError } = await import('./pipeline/errors.js');
 const { finalizeNoteMemory, autoIdentifySpeakersAtIngest } = await import('./pipeline/finalize.js');
 
 type DbError = { message: string; code?: string };
@@ -338,6 +339,9 @@ type RunnerOptions = {
   memory?: unknown;
   summaryPrompt?: unknown;
   noteError?: DbError;
+  // Owner read back after the note write (F3). undefined = the job user; null = no row.
+  savedNoteOwner?: string | null;
+  savedNoteReadError?: DbError;
   reply?: (call: GeminiCall) => GeminiReply;
 };
 
@@ -350,6 +354,10 @@ function runnerBoundary(t: test.TestContext, options: RunnerOptions = {}) {
     }
     if (call.table === 'user_memory') return { data: options.memory === undefined ? null : { memory: options.memory } };
     if (call.table === 'summary_prompt') return { data: options.summaryPrompt === undefined ? null : { prompt: options.summaryPrompt } };
+    if (call.table === 'note' && call.op === 'select') {
+      if (options.savedNoteReadError) return { error: options.savedNoteReadError };
+      return { data: options.savedNoteOwner === null ? null : { user_id: options.savedNoteOwner ?? 'u1' } };
+    }
     if (call.table === 'note' && options.noteError) return { error: options.noteError };
     return undefined;
   }, trace);
@@ -392,8 +400,10 @@ test('runSummarizeAudio happy path: stage writes, summary call, usage, note, che
   assert.deepEqual(trace, [
     'workflow_job.update', 'workflow_transcription_settings.select', 'workflow_job.update', 'workflow_transcript_checkpoint.select',
     'user_memory.select', 'workflow_job.update', 'gemini.generate', 'workflow_usage.insert', 'workflow_job.update',
-    'note.upsert', 'workflow_transcript_checkpoint.delete',
+    'note.upsert', 'note.select', 'workflow_transcript_checkpoint.delete',
   ]);
+  const ownerRead = calls.find((c) => c.table === 'note' && c.op === 'select')!;
+  assert.deepEqual([ownerRead.columns, ownerRead.filters], ['user_id', [['eq', 'id', 'n1']]], 'the saved note owner is read back by id');
   assert.ok(!calls.some((c) => c.table === 'summary_prompt'), 'a non-blank override skips the saved prompt');
 
   // Exactly one summary call (alternate-language summary disabled) with the pinned shape.
@@ -434,7 +444,7 @@ test('runSummarizeAudio happy path: stage writes, summary call, usage, note, che
     meeting_at: meetingStartAt, audio_file_id: 'file-1', duration_seconds: 90,
   });
   const cleanup = calls.find((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete')!;
-  assert.deepEqual(cleanup.filters, [['eq', 'note_id', 'n1']]);
+  assert.deepEqual(cleanup.filters, [['eq', 'note_id', 'n1'], ['eq', 'user_id', 'u1']]);
 
   assert.deepEqual(result, {
     transcript: segments, summary: '## Summary\nRoadmap agreed.', summaryTranslations: { en: '## Summary\nRoadmap agreed.', ko: '' },
@@ -545,6 +555,37 @@ test('runSummarizeAudio propagates a note write failure and keeps the transcript
   assert.equal(jobUpdates(calls).at(-1)?.stage, 'saving note');
 });
 
+test('runSummarizeAudio stops with NoteOwnershipConflictError when the saved note belongs to another user', async (t) => {
+  // The upsert ignores duplicates, so a job queued before the route check (S10 resume, orphan
+  // sweep) whose noteId is someone else's note "succeeds" without writing. Nothing after it
+  // may treat that note as the job user's.
+  quiet(t);
+  const { calls } = runnerBoundary(t, { savedNoteOwner: 'someone-else' });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), (error: any) => {
+    assert.equal(error.name, 'NoteOwnershipConflictError');
+    assert.equal(error.status, 403);
+    assert.equal(error.message, 'This note belongs to another user.');
+    assert.equal(error instanceof NoteOwnershipConflictError, true);
+    return true;
+  });
+  assert.ok(!calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'), 'stops right after the owner read');
+  assert.deepEqual(calls.filter((c) => c.table === 'note').map((c) => c.op), ['upsert', 'select']);
+  assert.equal(jobUpdates(calls).at(-1)?.stage, 'saving note', 'no terminal write from the pipeline');
+});
+
+test('runSummarizeAudio fails closed when the saved note cannot be read back', async (t) => {
+  quiet(t);
+  const readError = { code: '08006', message: 'connection lost' };
+  const failed = runnerBoundary(t, { savedNoteReadError: readError });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), (error) => error === readError);
+  assert.ok(!failed.calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'));
+  (supabase.from as unknown as { mock: { restore(): void } }).mock.restore();
+  (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
+  const missing = runnerBoundary(t, { savedNoteOwner: null });
+  await assert.rejects(runSummarizeAudio(baseInput(), 'job-1'), { message: 'Note n1 was not found after saving it.' });
+  assert.ok(!missing.calls.some((c) => c.table === 'workflow_transcript_checkpoint' && c.op === 'delete'));
+});
+
 test('runSummarizeAudio with attachments: upload, summary parts, attachment section call and usage', async (t) => {
   quiet(t);
   const attachments = [{ name: 'deck.pdf', mimeType: 'application/pdf', dataBase64: Buffer.from('PDF').toString('base64') }];
@@ -644,7 +685,7 @@ test('finalizeNoteMemory folds memory first, then names a solo speaker and refre
   assert.deepEqual(calls[0].filters, [['eq', 'user_id', 'u1']]);
   const update = calls.find((c) => c.table === 'note')!;
   assert.deepEqual(update.payload, { diarization: soloSegments.map((s) => ({ ...s, speaker: 'Andrew' })) });
-  assert.deepEqual(update.filters, [['eq', 'id', 'n1']]);
+  assert.deepEqual(update.filters, [['eq', 'id', 'n1'], ['eq', 'user_id', 'u1']]);
   assert.ok(http.generate[0].text.includes('Andrew: Note to self.\nAndrew: Ship it.'), 'insight sees the named transcript');
   assert.ok(http.generate[0].text.includes("Meeting participants (the transcript's speaker labels are these real names): Andrew."), 'insight sees the named speaker context');
   assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]).filter((m) => !String(m).includes('calling Gemini')), [
@@ -757,5 +798,46 @@ test('autoIdentifySpeakersAtIngest only names the single anonymous speaker after
     assert.ok(calls.some((c) => c.table === 'note' && c.op === 'update'), 'diarization written');
     assert.ok(!calls.some((c) => c.table === 'note_insight'), 'no insight row without an extraction');
     assert.equal(log.mock.calls.at(-1)?.arguments[0], 'Auto-named 1 speaker(s) for note n1: Andrew');
+  });
+});
+
+// Decision graph step inside S12 finalize (DEC-0027): it extracts only a note stored under
+// the job user, and an execution whose fenced step lost its lease starts nothing more.
+test('finalizeNoteMemory runs the decision graph only for the job user\'s note and never after a lost lease', async (t) => {
+  const previous = env.decisionGraphEnabled;
+  env.decisionGraphEnabled = true;
+  t.after(() => { env.decisionGraphEnabled = previous; });
+  const boundary = (st: test.TestContext, owner: string) => {
+    const calls = fakeDb(st, (call) => {
+      if (call.table === 'user_memory' && call.op === 'select') return { data: { memory: { version: 2, items: [] }, processed_note_ids: ['n1'] } };
+      if (call.table === 'note' && call.op === 'select') return { data: { id: 'n1', user_id: owner, name: 'Fixture', transcription: '', diarization: soloSegments } };
+      if (call.table === 'mn_extraction_runs' && call.op === 'select') return { data: [] };
+      return undefined;
+    });
+    fakeGemini(st, () => ({ status: 400, error: 'Fixture model failure' }));
+    return calls;
+  };
+  const decisionCalls = (calls: DbCall[]) => calls.filter((c) => c.table.startsWith('mn_'));
+  await t.test('the job user\'s note reaches the extraction run bookkeeping', async (st) => {
+    quiet(st);
+    const calls = boundary(st, 'u1');
+    await finalizeNoteMemory(baseInput({ userName: '' }), soloSegments);
+    assert.ok(decisionCalls(calls).length > 0, 'the decision graph ran');
+  });
+  await t.test('a note stored under another owner is skipped before any decision-graph read or write', async (st) => {
+    const { log } = quiet(st);
+    const calls = boundary(st, 'someone-else');
+    await finalizeNoteMemory(baseInput({ userName: '' }), soloSegments);
+    assert.equal(decisionCalls(calls).length, 0);
+    assert.ok(log.mock.calls.some((c) => String(c.arguments[0]).includes('skipped (note owner mismatch)')), 'logged as skipped');
+  });
+  await t.test('a lost lease in a fenced step stops the decision graph', async (st) => {
+    quiet(st);
+    const calls = boundary(st, 'u1');
+    const lost = { jobId: 'j1', owner: 'fixture-owner', generation: 1, attempt: 1, resumed: false, unknownPriorSubmission: null, lost: true } as unknown as Parameters<typeof finalizeNoteMemory>[2];
+    const complete = await finalizeNoteMemory(baseInput({ userName: 'Andrew' }), soloSegments, lost);
+    assert.equal(complete, false);
+    assert.equal(decisionCalls(calls).length, 0, 'no decision-graph call after the lease was lost');
+    assert.ok(!calls.some((c) => c.table === 'note' && c.op !== 'select'), 'no unfenced note write');
   });
 });

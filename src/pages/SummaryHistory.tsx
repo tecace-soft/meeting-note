@@ -668,6 +668,10 @@ const SummaryHistory: React.FC = () => {
     return note.user_id !== user.id && getNoteSharedUserIds(note).includes(user.id);
   };
 
+  // Regenerating rewrites the note's summary, so it is offered only on notes the current user
+  // owns (DEC-0027). The server still refuses to save a share recipient's regeneration.
+  const canRegenerateSummary = (note: Note): boolean => Boolean(user?.id) && note.user_id === user?.id;
+
   const getSharedByLabel = (note: Note): string => {
     const name = note.user_name?.trim();
     return name || 'Unknown user';
@@ -1384,7 +1388,7 @@ const SummaryHistory: React.FC = () => {
   };
 
   const handleRegenerateNoteSummary = async (note: Note) => {
-    if (!user?.id) return;
+    if (!user?.id || !canRegenerateSummary(note)) return;
     const diarRaw = getNoteDiarizationRaw(note);
     const segments = hasUsableDiarization(diarRaw) ? normalizeTranscript(diarRaw) : [];
     if (segments.length === 0) {
@@ -2022,26 +2026,28 @@ const SummaryHistory: React.FC = () => {
                               <UserCircle className="h-4 w-4 shrink-0" aria-hidden />
                               <span className={RESULT_ACTION_BTN_LABEL_CLASS}>{t('syncProfile')}</span>
                             </button>
-                            <button
-                              type="button"
-                              disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
-                              onClick={() => void handleRegenerateNoteSummary(note)}
-                              className={RESULT_ACTION_BTN_CLASS}
-                              title={!hasUsableDiarization(diarRaw) ? t('requiresDiarizedTranscription') : t('regenerateSummary')}
-                              aria-label={t('regenerateSummary')}
-                            >
-                              {regeneratingNoteId === note.id ? (
-                                <>
-                                  <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
-                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating...</span>
-                                </>
-                              ) : (
-                                <>
-                                  <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
-                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
-                                </>
-                              )}
-                            </button>
+                            {canRegenerateSummary(note) ? (
+                              <button
+                                type="button"
+                                disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
+                                onClick={() => void handleRegenerateNoteSummary(note)}
+                                className={RESULT_ACTION_BTN_CLASS}
+                                title={!hasUsableDiarization(diarRaw) ? t('requiresDiarizedTranscription') : t('regenerateSummary')}
+                                aria-label={t('regenerateSummary')}
+                              >
+                                {regeneratingNoteId === note.id ? (
+                                  <>
+                                    <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+                                    <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
+                                    <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
+                                  </>
+                                )}
+                              </button>
+                            ) : null}
                           </div>
                         </div>
                       );
@@ -2547,36 +2553,38 @@ const SummaryHistory: React.FC = () => {
                                             <UserCircle className="h-4 w-4 shrink-0" aria-hidden />
                                             <span className={RESULT_ACTION_BTN_LABEL_CLASS}>{t('syncProfile')}</span>
                                           </button>
-                                          <button
-                                            type="button"
-                                            disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
-                                            onClick={() => void handleRegenerateNoteSummary(note)}
-                                            className={RESULT_ACTION_BTN_CLASS}
-                                            title={
-                                              !hasUsableDiarization(diarRaw)
-                                                ? t('requiresDiarizedTranscription')
-                                                : regeneratingNoteId === note.id
+                                          {canRegenerateSummary(note) ? (
+                                            <button
+                                              type="button"
+                                              disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
+                                              onClick={() => void handleRegenerateNoteSummary(note)}
+                                              className={RESULT_ACTION_BTN_CLASS}
+                                              title={
+                                                !hasUsableDiarization(diarRaw)
+                                                  ? t('requiresDiarizedTranscription')
+                                                  : regeneratingNoteId === note.id
+                                                    ? 'Regenerating summary'
+                                                    : t('regenerateSummary')
+                                              }
+                                              aria-label={
+                                                regeneratingNoteId === note.id
                                                   ? 'Regenerating summary'
                                                   : t('regenerateSummary')
-                                            }
-                                            aria-label={
-                                              regeneratingNoteId === note.id
-                                                ? 'Regenerating summary'
-                                                : t('regenerateSummary')
-                                            }
-                                          >
-                                            {regeneratingNoteId === note.id ? (
-                                              <>
-                                                <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
-                                                <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating…</span>
-                                              </>
-                                            ) : (
-                                              <>
-                                                <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
-                                                <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
-                                              </>
-                                            )}
-                                          </button>
+                                              }
+                                            >
+                                              {regeneratingNoteId === note.id ? (
+                                                <>
+                                                  <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+                                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating…</span>
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
+                                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
+                                                </>
+                                              )}
+                                            </button>
+                                          ) : null}
                                         </div>
                                       </div>
                                     </div>
@@ -2831,36 +2839,38 @@ const SummaryHistory: React.FC = () => {
                               <UserCircle className="h-4 w-4 shrink-0" aria-hidden />
                               <span className={RESULT_ACTION_BTN_LABEL_CLASS}>{t('syncProfile')}</span>
                             </button>
-                            <button
-                              type="button"
-                              disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
-                              onClick={() => void handleRegenerateNoteSummary(note)}
-                              className={RESULT_ACTION_BTN_CLASS}
-                              title={
-                                !hasUsableDiarization(diarRaw)
-                                  ? t('requiresDiarizedTranscription')
-                                  : regeneratingNoteId === note.id
+                            {canRegenerateSummary(note) ? (
+                              <button
+                                type="button"
+                                disabled={regeneratingNoteId === note.id || !hasUsableDiarization(diarRaw)}
+                                onClick={() => void handleRegenerateNoteSummary(note)}
+                                className={RESULT_ACTION_BTN_CLASS}
+                                title={
+                                  !hasUsableDiarization(diarRaw)
+                                    ? t('requiresDiarizedTranscription')
+                                    : regeneratingNoteId === note.id
+                                      ? 'Regenerating summary'
+                                      : t('regenerateSummary')
+                                }
+                                aria-label={
+                                  regeneratingNoteId === note.id
                                     ? 'Regenerating summary'
                                     : t('regenerateSummary')
-                              }
-                              aria-label={
-                                regeneratingNoteId === note.id
-                                  ? 'Regenerating summary'
-                                  : t('regenerateSummary')
-                              }
-                            >
-                              {regeneratingNoteId === note.id ? (
-                                <>
-                                  <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
-                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating…</span>
-                                </>
-                              ) : (
-                                <>
-                                  <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
-                                  <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
-                                </>
-                              )}
-                            </button>
+                                }
+                              >
+                                {regeneratingNoteId === note.id ? (
+                                  <>
+                                    <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+                                    <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerating…</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
+                                    <span className={RESULT_ACTION_BTN_LABEL_CLASS}>Regenerate</span>
+                                  </>
+                                )}
+                              </button>
+                            ) : null}
                           </div>
                         </div>
                       );
