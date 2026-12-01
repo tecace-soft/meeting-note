@@ -37,8 +37,9 @@ async function bootStaleJob(options: { leaseExpiresAt?: string; transcriptId?: s
         transcript_submission_count: options.transcriptId ? 1 : 0, claim_outcome: 'claimed' }]);
     }
     if (url.hostname === 'supabase.invalid' && url.pathname.endsWith('/workflow_transcript_checkpoint') && !options.checkpoint && method === 'GET') return Response.json(null);
-    // No note was persisted before the restart.
-    if (url.hostname === 'supabase.invalid' && url.pathname.endsWith('/note') && method === 'GET' && url.searchParams.get('id') === 'eq.fixture-note') return Response.json(null);
+    // No note was persisted before the restart. The owner read-back after the resumed run's own
+    // upsert (select=user_id) falls through to the fixture, which answers with the job user.
+    if (url.hostname === 'supabase.invalid' && url.pathname.endsWith('/note') && method === 'GET' && url.searchParams.get('id') === 'eq.fixture-note' && url.searchParams.get('select') !== 'user_id') return Response.json(null);
     return originalFetch(input, init);
   });
   const { server, startServer } = await import('./index.js');
