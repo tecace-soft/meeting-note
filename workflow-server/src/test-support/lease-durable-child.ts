@@ -11,7 +11,7 @@ const chain = [
   'supabase/migrations/20260602123000_enable_backend_table_rls.sql',
   'supabase/migrations/20261009120100_reliability_transcript_checkpoint_and_active_job_uniq.sql',
   'supabase/migrations/20261026120000_workflow_job_s10_lease_and_resume.sql',
-  'supabase/migrations/20261029180000_workflow_job_s12_shutdown.sql',
+  'supabase/migrations/20261201120000_workflow_job_s12_shutdown.sql',
 ];
 for (const path of chain) await db.exec(await readFile(new URL('../../../' + path, import.meta.url), 'utf8'));
 const { rows } = await db.query<{ id: string }>(`insert into public.workflow_job(user_id,note_id,type,status,request)

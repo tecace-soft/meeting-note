@@ -23,6 +23,7 @@ const CHAIN = [
   'supabase/migrations/20261009120100_reliability_transcript_checkpoint_and_active_job_uniq.sql',
 ];
 const S10 = 'supabase/migrations/20261026120000_workflow_job_s10_lease_and_resume.sql';
+const S12 = 'supabase/migrations/20261201120000_workflow_job_s12_shutdown.sql';
 const TABLE_FUNCTIONS = new Set(['workflow_job_claim']);
 const sql = (path: string) => readFile(new URL('../../' + path, import.meta.url), 'utf8');
 
@@ -35,7 +36,7 @@ async function database(options: { s10: boolean; s12?: boolean }) {
     await db.exec(await sql(S10));
   }
   if (options.s12) {
-    const migration = await sql('supabase/migrations/20261029180000_workflow_job_s12_shutdown.sql');
+    const migration = await sql(S12);
     await db.exec(migration);
     await db.exec(migration);
   }
@@ -517,8 +518,66 @@ test('S12: operator PRE/POST documents execute as single aggregate queries', { t
   assert.equal(queries.length, 2, 'one PRE and one POST query');
   const pre = (await db.query<{ s12_pre: Record<string, unknown> }>(queries[0]!)).rows[0]!.s12_pre;
   assert.deepEqual(pre, { missing_columns: [], active_jobs: 0, recent_completed: 0, active_null_or_foreign_note_owners: 0 });
-  await db.exec(await sql('supabase/migrations/20261029180000_workflow_job_s12_shutdown.sql'));
+  await db.exec(await sql(S12));
   const post = (await db.query<{ s12_post: Record<string, unknown> }>(queries[1]!)).rows[0]!.s12_post;
   assert.deepEqual(post, { schema_ok: true, functions_ok: true, grants_ok: true, strict_note_ownership: true,
     pending_enrichment: 0, invalid_postprocessing_states: 0, active_jobs: 0 });
+});
+
+// Production apply order (S10, then the deployed 2026-11 hardening migration, then S12). The
+// workflow fixture lacks the objects the hardening file alters, so this adds synthetic stubs
+// for them; the hardening and S12 files then run unchanged. S12 must apply cleanly on top,
+// leave the hardening policies and RPC grants intact, and pass the operator PRE/POST checks.
+const HARDENING = 'supabase/migrations/20261107120000_security_audit_hardening.sql';
+const HARDENING_STUBS = `
+create schema auth;
+create schema storage;
+grant usage on schema auth, storage to anon, authenticated, service_role;
+create function auth.jwt() returns jsonb language sql stable as $$ select nullif(current_setting('request.jwt.claims', true), '')::jsonb $$;
+create function storage.foldername(name text) returns text[] language sql immutable as $$ select (string_to_array(name, '/'))[1:array_length(string_to_array(name, '/'), 1) - 1] $$;
+create table storage.objects (id serial primary key, bucket_id text, name text, owner_id text);
+alter table storage.objects enable row level security;
+alter table public.note add column shared_users text[] default array[]::text[];
+create table public.project (id text primary key, user_id text, shared_users text[] default array[]::text[]);
+create table public.note_image (id text primary key, note_id text, user_id text, bucket text, storage_path text, thumbnail_storage_path text);
+alter table public.note_image enable row level security;
+create table public.chat (id text primary key, user_id text, project_id text, message text);
+alter table public.chat enable row level security;
+create function public.add_note_to_project_for_user(p_note_id text, p_project_id text, p_user_id text) returns void language sql security definer as $$ select null::void $$;
+create function public.remove_note_from_project_for_user(p_note_id text, p_project_id text, p_user_id text) returns void language sql security definer as $$ select null::void $$;
+`;
+
+test('S12 applies after the 2026-11 hardening migration in production order and keeps both sets of guarantees', { timeout: 120000 }, async (t) => {
+  const db = await database({ s10: true });
+  t.after(() => db.close());
+  await db.exec(HARDENING_STUBS);
+  await db.exec(await sql(HARDENING));
+  const document = await sql('docs/refactor/S12_MIGRATION_CHECKS.md');
+  const [preQuery, postQuery] = [...document.matchAll(/```sql\n([\s\S]*?)```/g)].map((match) => match[1]!);
+  const pre = (await db.query<{ s12_pre: Record<string, unknown> }>(preQuery!)).rows[0]!.s12_pre;
+  assert.deepEqual(pre, { missing_columns: [], active_jobs: 0, recent_completed: 0, active_null_or_foreign_note_owners: 0 });
+  const migration = await sql(S12);
+  await db.exec(migration);
+  await db.exec(migration);
+  const post = (await db.query<{ s12_post: Record<string, unknown> }>(postQuery!)).rows[0]!.s12_post;
+  assert.deepEqual(post, { schema_ok: true, functions_ok: true, grants_ok: true, strict_note_ownership: true,
+    pending_enrichment: 0, invalid_postprocessing_states: 0, active_jobs: 0 });
+  // The hardening grants and policies survive S12 untouched.
+  for (const fn of ['add_note_to_project_for_user', 'remove_note_from_project_for_user']) {
+    for (const role of ['anon', 'authenticated']) {
+      const { rows } = await db.query<{ ok: boolean }>('select has_function_privilege($1, $2, \'execute\') as ok', [role, `public.${fn}(text, text, text)`]);
+      assert.equal(rows[0]!.ok, false, `${role} still cannot run ${fn}`);
+    }
+  }
+  const policies = (await db.query<{ policyname: string }>(
+    "select policyname from pg_policies where policyname in ('meeting_note_images_authenticated_select','note_image_owner_insert','note_image_owner_update','chat_author_update') order by policyname")).rows.map((r) => r.policyname);
+  assert.deepEqual(policies, ['chat_author_update', 'meeting_note_images_authenticated_select', 'note_image_owner_insert', 'note_image_owner_update']);
+  // And the S12 fence still refuses another user's note on the merged schema.
+  const rpc = pgliteRpc(db);
+  const id = await insertJob(db, { noteId: 'victim-note' });
+  await db.exec("insert into public.note(id,user_id) values ('victim-note','victim')");
+  assert.equal((await asRole(db, 'service_role', () => createJobLeaseStore(rpc, 'owner').claim(id, 'start'))).kind, 'claimed');
+  const args = { p_job_id: id, p_owner: 'owner', p_generation: 1, p_note: { id: 'victim-note', user_id: 'fixture-user', summary: 'overwrite' }, p_mode: 'insert' };
+  assert.deepEqual(await asRole(db, 'service_role', () => rpc('workflow_job_persist_note', args, 5000)), { data: false, error: null });
+  assert.equal((await db.query<{ user_id: string; summary: string | null }>("select user_id, summary from public.note where id='victim-note'")).rows[0]?.user_id, 'victim');
 });

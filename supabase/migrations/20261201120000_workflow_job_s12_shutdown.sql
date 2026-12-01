@@ -1,5 +1,8 @@
 -- S12: bounded shutdown handoff and atomic job-owned note writes.
 -- Andrew applies this file in SQL Editor after the combined PRE check.
+-- Apply order: after S10 (20261026120000) and the 2026-11 hardening (20261107120000).
+-- It depends only on S10 and touches no object of the hardening or decision-graph files;
+-- the timestamp (written 2026-10-29, renamed 2026-12-01) follows that apply order.
 -- No recording, request, transcript marker or checkpoint is deleted.
 begin;
 alter table public.workflow_job

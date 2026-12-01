@@ -76,3 +76,20 @@ Andrew는 completed 뒤 후처리의 pending과 기존 request/result 보존을 
 후처리 화자 이름 저장은 기존 diarization도 비교해 수동 편집을 덮어쓰지 않는다.
 마이그레이션은 파일만 제공하며 Andrew가 SQL Editor에서 적용한다.
 PRE/POST 단일 쿼리와 판정 및 롤백은 S12_MIGRATION_CHECKS.md에 있다.
+
+## main 병합 뒤 소유권과 decision graph (2026-12-01)
+
+2026-11 보안 강화(#83, DEC-0027)와 decision graph(#70-#80)를 이 브랜치에 병합했다.
+S12의 fence와 DEC-0027의 소유권 검사가 함께 성립하도록 아래처럼 맞췄다.
+
+- 본문 note 저장: 원자적 RPC가 거부하면 note 소유자를 읽는다.
+  다른 사용자이거나 소유자가 없으면 실행권을 잃은 것으로 보지 않고 NoteOwnershipConflictError로 job을 한 번 실패시키며, 아직 가진 fence로 쓰고 incident를 남긴다.
+  note가 없거나 읽기가 실패하면 이전처럼 실행권 상실로 두고 복구가 판단한다.
+  RPC 성공 뒤의 assertSavedNoteOwnedBy는 fence 경로에서는 중복이지만 모든 경로에 같은 검사로 남겼다.
+- 복구: 다른 사용자 또는 소유자 없는 note를 가리키는 job은 요청을 읽거나 다시 실행하지 않고 같은 소유권 메시지로 실패시키며 incident를 남긴다.
+  이전 S12는 claim 상한까지 미뤘고, main은 다시 실행한 뒤 저장 직후 검사에서 멈췄다.
+- 후처리 화자 이름: fence 경로는 RPC를 쓰고, fence 없는 경로(동기 route, S10 이전 job)는 user_id 조건으로 갱신한다.
+- decision graph: postprocessing_status에 넣지 않고 fence도 두지 않는다.
+  자체 실행 lease와 멱등성(mn_extraction_runs)이 있고, 저장된 note 소유자 기준으로만 쓰며, 재실행 경로(run_decision_backfill)가 따로 있다.
+  종료 취소나 실행권 상실 뒤에는 시작하지 않고, job 사용자가 소유하지 않은 note는 건너뛴다.
+

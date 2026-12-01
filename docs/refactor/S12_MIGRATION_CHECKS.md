@@ -2,8 +2,20 @@
 
 Andrew가 SQL Editor에서 적용한다.
 에이전트는 운영 DB에 접속하거나 이 SQL을 적용하지 않는다.
-대상 파일은 `supabase/migrations/20261029180000_workflow_job_s12_shutdown.sql`이다.
+대상 파일은 `supabase/migrations/20261201120000_workflow_job_s12_shutdown.sql`이다.
 S10 마이그레이션이 이미 적용된 DB가 전제다.
+
+## 적용 순서와 파일 이름 (2026-12-01)
+
+이 파일은 2026-10-29에 `20261029180000`으로 작성됐고, main 병합 때 `20261201120000`으로 이름만 바꿨다.
+SQL 내용은 바뀌지 않았다.
+운영 적용 순서는 S10(`20261026120000`), 2026-11 보안 강화(`20261107120000`, 이미 적용됨), 그다음 S12다.
+파일 순서를 실제 적용 순서와 맞춰, supabase CLI가 원격의 마지막 마이그레이션보다 이른 미적용 파일을 만나 `db push`를 거부하거나 `--include-all`을 요구하는 일을 없앴다.
+S12는 S10에만 의존한다.
+보안 강화 파일(RPC 두 개의 실행 권한, note_image와 storage 정책, chat 정책)과 decision graph 파일(`mn_*`)이 다루는 객체를 S12는 건드리지 않고, 두 파일도 `workflow_job_*` 함수나 note 정책을 바꾸지 않는다.
+PGlite 테스트가 S10, 보안 강화, S12 순서로 실제 파일을 적용하고 아래 PRE/POST와 보안 강화의 권한과 정책 유지를 확인한다.
+아래 PRE/POST는 병합 뒤 스키마에서도 그대로 유효하다.
+`strict_note_ownership`이 보는 `workflow_job_claim` 정의는 S10과 S12만 바꾼다.
 
 ## 배포 순서와 판정
 
