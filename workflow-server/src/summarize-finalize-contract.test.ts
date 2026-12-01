@@ -55,6 +55,7 @@ function fakeDb(t: test.TestContext, handler: DbHandler = () => undefined, trace
       in: (column: string, value: unknown) => { call.filters.push(['in', column, value]); return chain; },
       order: () => chain,
       limit: () => chain,
+      abortSignal: () => chain,
       maybeSingle: finish,
       single: finish,
       then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) => finish().then(resolve, reject),

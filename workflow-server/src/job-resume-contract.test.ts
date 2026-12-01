@@ -764,3 +764,20 @@ test('S12 with DEC-0027: a fenced insert refused for another user\'s note fails 
   await processSummarizeJob('own-fenced-insert', input());
   assert.equal(terminal(f, 'own-fenced-insert'), undefined, 'a refused insert of an own note neither fails nor completes');
 });
+
+// Review L3: after a successful fenced save the RPC has already proved the owner, so a failed
+// owner read-back (error or timeout) defers to recovery instead of failing the job; a real
+// mismatch still fails it (covered above).
+test('S12: a failed owner read-back after a successful fenced save defers instead of failing the job', { timeout: 10000 }, async (t) => {
+  t.mock.method(console, 'log', () => undefined);
+  t.mock.method(console, 'warn', () => undefined);
+  const f = await fixture(t, (url, method) => (isTable(url, 'note') && method === 'GET' && url.searchParams.get('select') === 'user_id'
+    ? Response.json({ code: '57014', message: 'Synthetic statement timeout', details: null, hint: null }, { status: 500 })
+    : undefined));
+  await processSummarizeJob('readback-failed', input());
+  assert.equal(rpcCalls(f, 'workflow_job_persist_note').length, 1, 'the fenced save ran');
+  assert.equal(terminal(f, 'readback-failed'), undefined, 'neither failed nor completed; recovery completes it from the saved note');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'workflow_transcript_checkpoint') && c.method === 'DELETE'), 'the checkpoint is kept');
+  assert.ok(!f.state.calls.some((c) => isRpc(c.url, 'workflow_job_write_enrichment')), 'no enrichment');
+  assert.ok(!f.state.calls.some((c) => isTable(c.url, 'feedback_issues')), 'no incident');
+});
