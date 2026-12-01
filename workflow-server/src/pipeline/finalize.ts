@@ -7,6 +7,8 @@ import { supabase } from '../db/supabaseClient.js';
 import { formatTranscriptText, type TranscriptSegment } from '../parsers.js';
 import { extractAndStoreInsight, foldNoteIntoMemory } from '../memory.js';
 import { buildSpeakerContextFromSegments } from './speakerContext.js';
+import { runDecisionExtraction } from '../decisions/job.js';
+import { runDecisionLinking } from '../decisions/link.js';
 import type { SummarizeAudioInput } from './types.js';
 
 // Post-summary enrichment that does NOT change the returned summary: fold the note
@@ -49,6 +51,25 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
       });
     } catch (identifyError) {
       console.warn(`Auto speaker identify failed for note ${input.noteId}:`, identifyError);
+    }
+
+    // Decision Graph Job A (docs/decision-graph.md). Feature-flagged, off by default. Runs last
+    // so it sees any speaker names applied above; reads the note from the DB itself.
+    if (env.decisionGraphEnabled) {
+      const outcome = await runDecisionExtraction({
+        supabase,
+        apiKey: env.geminiApiKey,
+        noteId: input.noteId,
+        model: env.decisionGraphModel,
+        // The recorder's own zone when the client sent one; the note-name prefix wins anyway.
+        timeZone: typeof input.userTimeZone === 'string' && input.userTimeZone.trim() ? input.userTimeZone.trim() : env.decisionGraphTimeZone,
+      });
+      console.log(`[decision-graph] note=${input.noteId} ${outcome.status}${'reason' in outcome ? ` (${outcome.reason})` : ''}`);
+      // Job B: link this note's decisions to the owner's earlier ones (M2).
+      if (outcome.status === 'done') {
+        const linked = await runDecisionLinking({ supabase, apiKey: env.geminiApiKey, noteId: input.noteId, model: env.decisionGraphModel });
+        console.log(`[decision-graph] link note=${input.noteId} ${linked.status}${linked.status === 'done' ? ` inserted=${linked.inserted} superseded=${linked.superseded}` : ` (${linked.reason})`}`);
+      }
     }
   } catch (finalizeError) {
     console.warn(`finalizeNoteMemory failed for note ${input.noteId}:`, finalizeError);
@@ -107,7 +128,7 @@ async function applyNamedSpeakers(
     const name = nameByLabel.get(seg.speaker);
     return name ? { ...seg, speaker: name } : seg;
   });
-  const { error: updateError } = await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId);
+  const { error: updateError } = await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId).eq('user_id', userId);
   if (updateError) {
     console.warn(`Diarization update failed for note ${noteId}: ${updateError.message}`);
     return;

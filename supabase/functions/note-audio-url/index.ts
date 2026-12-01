@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.87.1';
 import { authorizeMicrosoftGraphToken, clientKindOf } from '../_shared/msGraphAllowlist.ts';
+import { decideAudioSigning, decideFromOwnerFileRow } from './audioOwnership.ts';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -110,18 +111,23 @@ async function signObject(
   return signedData.signedUrl;
 }
 
+/** Bounded existence check: does the note owner have a file row for this exact object? */
+async function ownerHasFileRow(
+  adminClient: SupabaseClient,
+  bucket: string,
+  storagePath: string,
+  ownerId: string,
+): Promise<boolean> {
+  const { data, error } = await adminClient.from('file').select('id').eq('user_id', ownerId).eq('bucket', bucket).eq('storage_path', storagePath).limit(1);
+  if (error) throw error;
+  return Array.isArray(data) && data.length > 0;
+}
+
 /**
- * Sign a private audio object ONLY when the note owner owns it (R01). Hybrid
- * ownership check, because this bucket predates owner tracking:
- *   - When storage.objects.owner_id is present, it is authoritative and NOT
- *     client-forgeable (Supabase sets it to the uploader's JWT sub at upload),
- *     so modern objects use the strict check.
- *   - When owner_id is null (legacy objects uploaded before owner tracking; a
- *     majority of this bucket today), fall back to a public.file row owned by the
- *     note owner that points at this exact object. The file row is client-writable
- *     so this is weaker, but it is strictly better than the previous no-check
- *     behavior and the fallback set shrinks as new uploads carry owner_id and the
- *     legacy rows are backfilled.
+ * Sign a private audio object ONLY when the note owner owns it (R01). The decision
+ * (storage owner_id first, then the android/<uid>/ path, then an owner-owned file
+ * row, and never another user's file row) lives in ./audioOwnership.ts, which
+ * documents why each signal is or is not trusted.
  * Returns the signed URL, or null when ownership cannot be established (caller
  * falls through to the next candidate). Throws if the ownership RPC is
  * unavailable, so the function fails CLOSED; apply the backing migration first.
@@ -137,21 +143,16 @@ async function signIfOwned(
     p_name: storagePath,
   });
   if (ownerError) throw ownerError;
-  if (typeof owner === 'string' && owner) {
-    // Modern object: storage owner_id is authoritative.
-    return owner === ownerId ? await signObject(adminClient, bucket, storagePath) : null;
+  let step = decideAudioSigning({
+    bucket,
+    storagePath,
+    noteOwnerId: ownerId,
+    objectOwnerId: typeof owner === 'string' ? owner : null,
+  });
+  if (step.action === 'check-owner-file-row') {
+    step = decideFromOwnerFileRow(await ownerHasFileRow(adminClient, bucket, storagePath, ownerId));
   }
-  // Legacy object with no recorded owner_id: require a file row owned by the note owner.
-  const { data: ownedFile, error: fileError } = await adminClient
-    .from('file')
-    .select('id')
-    .eq('user_id', ownerId)
-    .eq('bucket', bucket)
-    .eq('storage_path', storagePath)
-    .limit(1)
-    .maybeSingle();
-  if (fileError) throw fileError;
-  return ownedFile ? await signObject(adminClient, bucket, storagePath) : null;
+  return step.action === 'sign' ? await signObject(adminClient, bucket, storagePath) : null;
 }
 
 function normalizeSharedUsers(raw: unknown): string[] {

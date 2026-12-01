@@ -5,7 +5,7 @@
 // jobs/lease and ops modules only (never index.ts or routes).
 import { raiseIncident } from '../ops/incidents.js';
 import type { SummarizeAudioInput, SummarizeAudioResult } from '../pipeline/types.js';
-import { AudioUnavailableError, NoSpeechDetectedError, redactSignedUrls } from '../pipeline/errors.js';
+import { AudioUnavailableError, NoSpeechDetectedError, NoteOwnershipConflictError, redactSignedUrls } from '../pipeline/errors.js';
 import { runSummarizeAudio } from '../pipeline/summarize.js';
 import { finalizeNoteMemory } from '../pipeline/finalize.js';
 import { updateWorkflowJob, JOB_HEARTBEAT_INTERVAL_MS, type JobRef } from './store.js';
@@ -157,6 +157,15 @@ async function runJob(job: string | JobExecution, input: SummarizeAudioInput): P
       // fileId, an ownership check that did not match, or a failed re-sign; #23), is an
       // expected outcome: the recording is kept and the user restarts the summary.
       console.warn(`Workflow job ${jobId} could not be resumed because its audio link no longer answers (${error.detail}); surfacing to the user without an incident.`);
+    } else if (error instanceof NoteOwnershipConflictError) {
+      // Terminal and never retried: the job named a note another user owns (queued before the
+      // route check, or a forged request). Nothing was written; flag it for a security review.
+      console.warn(`Workflow job ${jobId} stopped: note ${error.noteId} belongs to another user, so nothing was saved and enrichment is skipped.`);
+      void raiseIncident({
+        title: 'Summarize job named a note owned by another user',
+        error,
+        context: { jobId, noteId: input.noteId, userId: input.userId },
+      });
     } else {
       console.error(`Workflow job ${jobId} failed:`, error);
       void raiseIncident({

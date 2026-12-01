@@ -373,6 +373,11 @@ const TranscriptionSummary: React.FC = () => {
   const [isEditingSummary, setIsEditingSummary] = useState(false);
   const [editedSummary, setEditedSummary] = useState<string>('');
   const [currentNoteId, setCurrentNoteId] = useState<string | null>(null);
+  // The account that started (or resumed) the open note's summary job on this page. The job status
+  // read is owner-checked and the server refuses a job on another user's note, so that account owns
+  // the note. Regenerating is offered only while it is the signed-in user (DEC-0027).
+  const [currentNoteOwnerId, setCurrentNoteOwnerId] = useState<string | null>(null);
+  const isCurrentNoteOwner = Boolean(user?.id) && currentNoteOwnerId === user?.id;
   const [isKnowledgeModalOpen, setIsKnowledgeModalOpen] = useState(false);
   // U1 (DEC-0024): automatic summary after a recording stops or a file is chosen.
   // A recording stop records an intent; once its audio exists the grace countdown starts.
@@ -410,7 +415,8 @@ const TranscriptionSummary: React.FC = () => {
 
   // U9 (DEC-0024): once every main speaker has a real name, refresh the summary with the names
   // (debounced, one request at a time, never over a hand edit without asking).
-  const nameRefreshNoteId = summaryResult && currentNoteId && !isSummarizing ? currentNoteId : null;
+  // Non-owners get no automatic refresh: a null note id keeps the hook idle and resets it.
+  const nameRefreshNoteId = summaryResult && currentNoteId && !isSummarizing && isCurrentNoteOwner ? currentNoteId : null;
   const generatedSummaryTexts = useMemo(
     () => (summaryResult ? [summaryResult.summary, ...Object.values(summaryResult.summaryTranslations ?? {})] : []),
     [summaryResult]
@@ -423,6 +429,7 @@ const TranscriptionSummary: React.FC = () => {
     isEditing: isEditingSummary,
     regenerate: async (segments, signal) => {
       if (!currentNoteId || !user?.id) throw new Error('No note is open.');
+      if (!isCurrentNoteOwner) throw new Error('Only the note owner can regenerate its summary.');
       const token = await getAccessToken();
       if (!token) throw new Error('Could not acquire Microsoft access token.');
       const speakerProfiles = await loadSpeakerProfilesForSummary(user.id, segments);
@@ -1497,6 +1504,7 @@ const TranscriptionSummary: React.FC = () => {
       if (!user?.id) throw new Error('Not signed in.');
       noteId = noteIdForFile(file, user.id);
       setCurrentNoteId(noteId);
+      setCurrentNoteOwnerId(user.id);
 
       if (!WORKFLOW_API_URL) {
         throw new Error('Workflow API URL is not configured.');
@@ -1600,6 +1608,7 @@ const TranscriptionSummary: React.FC = () => {
     setSummaryProgress({ stage: 'resuming', progress: 0 });
     setSummaryError(null);
     setCurrentNoteId(persisted.noteId);
+    setCurrentNoteOwnerId(user.id);
     void (async () => {
       const token = await getAccessToken();
       if (!token) {
@@ -3091,24 +3100,26 @@ const TranscriptionSummary: React.FC = () => {
                         <UserCircle className="h-4 w-4 shrink-0" aria-hidden />
                         <span className={resultActionBtnLabelClass}>{t('syncProfile')}</span>
                       </button>
-                      <button
-                        type="button"
-                        title={t('updateSummaryWithNames')}
-                        aria-label={t('updateSummaryWithNames')}
-                        disabled={isRegenerating || summaryResult.transcript.length === 0}
-                        onClick={() => {
-                          setResultsTab('summary');
-                          nameRefresh.runManual();
-                        }}
-                        className={resultActionBtnClass}
-                      >
-                        {isRegenerating ? (
-                          <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
-                        ) : (
-                          <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
-                        )}
-                        <span className={resultActionBtnLabelClass}>{t('updateSummaryWithNames')}</span>
-                      </button>
+                      {isCurrentNoteOwner ? (
+                        <button
+                          type="button"
+                          title={t('updateSummaryWithNames')}
+                          aria-label={t('updateSummaryWithNames')}
+                          disabled={isRegenerating || summaryResult.transcript.length === 0}
+                          onClick={() => {
+                            setResultsTab('summary');
+                            nameRefresh.runManual();
+                          }}
+                          className={resultActionBtnClass}
+                        >
+                          {isRegenerating ? (
+                            <Loading className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+                          ) : (
+                            <ArrowsReload01 className="h-4 w-4 shrink-0" aria-hidden />
+                          )}
+                          <span className={resultActionBtnLabelClass}>{t('updateSummaryWithNames')}</span>
+                        </button>
+                      ) : null}
                     </div>
                   </div>
                 )}
@@ -3535,6 +3546,7 @@ const TranscriptionSummary: React.FC = () => {
                   setIsEditingGeneratedTitle(false);
                   setGeneratedTitleDraft('');
                   setCurrentNoteId(null);
+                  setCurrentNoteOwnerId(null);
                   setResultsTab('summary');
                   setShowDiscardModal(false);
                 }}

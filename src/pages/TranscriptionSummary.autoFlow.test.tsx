@@ -388,6 +388,32 @@ describe('TranscriptionSummary speaker suggestions and name-aware refresh (U9)',
     expect(regenerateCalls()).toHaveLength(1);
     expect(submitCalls()).toHaveLength(0);
   });
+
+  it('a signed-in user who does not own the open note gets no regenerate button and no automatic refresh', async () => {
+    const owner = h.auth.user;
+    try {
+      window.localStorage.setItem('meeting-note:active-summary-job', JSON.stringify({ jobId: 'job-1', noteId: 'note-1' }));
+      const view = renderPage();
+      await screen.findByText('Generic summary about Speaker A.');
+      expect(screen.getByRole('button', { name: 'updateSummaryWithNames' })).toBeInTheDocument();
+      // Another account signs in on the same tab while the owner's note is still on screen.
+      h.auth = { ...h.auth, user: { id: 'user-2', displayName: 'Someone else' } };
+      view.rerender(
+        <MemoryRouter initialEntries={[{ pathname: '/transcription-summary' }]}>
+          <TranscriptionSummary />
+        </MemoryRouter>
+      );
+      expect(screen.getByText('Generic summary about Speaker A.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'updateSummaryWithNames' })).not.toBeInTheDocument();
+      await nameMainSpeakers();
+      await passDebounce();
+      expect(regenerateCalls()).toHaveLength(0);
+      expect(h.saveIfUnsaved).not.toHaveBeenCalled();
+      expect(h.patchOwnedNoteReturningId).not.toHaveBeenCalled();
+    } finally {
+      h.auth = { ...h.auth, user: owner };
+    }
+  });
 });
 
 describe('review #61: Done protects an editor opened during a refresh save', () => {
