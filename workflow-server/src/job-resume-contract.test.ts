@@ -17,6 +17,7 @@ process.env.ASSEMBLYAI_API_KEY = 'synthetic-assembly';
 process.env.F9_OPS_AGENT_ENABLED = 'true';
 const { audioUnavailableMessage } = await import('./pipeline/errors.js');
 const { parseSummarizeInput } = await import('./pipeline/inputs.js');
+const { notePersistRejectedMessage } = await import('./pipeline/errors.js');
 const { workflowFixture, summarizeBody, USER, OTHER } = await import('./test-support/workflow.js');
 const { processSummarizeJob, completedJobResults } = await import('./jobs/runner.js');
 const {
@@ -670,26 +671,75 @@ test('the sweep falls back to the pre-S10 behavior when the S10 columns or RPCs 
   await turn();
 });
 
-test('S12: a lost or unavailable atomic note RPC never falls back to an unfenced note write', { timeout: 10000 }, async (t) => {
+// The fenced note write never falls back to an unfenced insert. A deterministic database
+// error fails the job once under the fence with a localized message and an incident; an
+// unknown outcome (timeout, network, 5xx, retryable SQLSTATE) or a refusal for the job
+// user's own note defers to recovery without a terminal write.
+type PersistReply = () => Response | Promise<Response>;
+const rpcError = (code: string, status: number) => () => Response.json({ code, message: `Synthetic ${code}`, details: null, hint: null }, { status });
+const DETERMINISTIC: Array<[string, PersistReply]> = [
+  ['22P02 invalid text representation', rpcError('22P02', 400)],
+  ['22023 invalid parameter (the RPC payload guard)', rpcError('22023', 400)],
+  ['23502 not-null violation', rpcError('23502', 400)],
+  ['42501 permission denied', rpcError('42501', 403)],
+  ['42883 undefined function', rpcError('42883', 404)],
+  ['PGRST202 function missing from the schema cache (unsupported)', rpcError('PGRST202', 404)],
+];
+const UNKNOWN: Array<[string, PersistReply]> = [
+  ['network failure', () => { throw new TypeError('fetch failed'); }],
+  ['timeout', () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); }],
+  ['502 without a code', () => new Response('bad gateway', { status: 502 })],
+  ['40001 serialization failure', rpcError('40001', 500)],
+  ['57014 statement timeout', rpcError('57014', 500)],
+  ['23 (a DOMException code, not a SQLSTATE)', rpcError('23', 500)],
+  ['false for the job user\'s own note (fence mismatch)', () => Response.json(false)],
+];
+
+test('S12: a deterministic atomic note RPC error fails the job once under the fence, with a localized message and an incident', { timeout: 30000 }, async (t) => {
   t.mock.method(console, 'log', () => undefined);
   t.mock.method(console, 'warn', () => undefined);
-  let missing = false;
-  const f = await fixture(t, (url) => {
+  t.mock.method(console, 'error', () => undefined);
+  let reply: PersistReply = () => Response.json(true);
+  const f = await fixture(t, (url) => (isRpc(url, 'workflow_job_persist_note') ? reply() : undefined));
+  for (const [label, next] of DETERMINISTIC) {
+    for (const language of ['en', 'ko'] as const) {
+      f.reset(); reply = next;
+      await processSummarizeJob('note-rejected', parseSummarizeInput({ ...summarizeBody, language }));
+      const persisted = rpcCalls(f, 'workflow_job_persist_note');
+      assert.equal(persisted.length, 1, `${label}: one fenced write, no retry`);
+      const failed = terminal(f, 'note-rejected');
+      assert.deepEqual([failed?.status, failed?.error], ['failed', notePersistRejectedMessage(language)], `${label} (${language})`);
+      const failure = rpcCalls(f, 'workflow_job_write').find((c) => (c.body.p_patch as Record<string, unknown>).status === 'failed')!;
+      assert.deepEqual([failure.body.p_owner, failure.body.p_generation], [JOB_INSTANCE_ID, 1], `${label}: failed under the held fence`);
+      assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note') && c.method !== 'GET'), `${label}: no unfenced note fallback`);
+      assert.ok(!f.state.calls.some((c) => isRpc(c.url, 'workflow_job_write_enrichment') || isRpc(c.url, 'workflow_job_postprocessing_done')), `${label}: no enrichment`);
+      assert.ok(!completedJobResults.has('note-rejected'), `${label}: nothing cached`);
+      await until(() => f.state.calls.some((c) => isTable(c.url, 'feedback_issues')), `${label}: the incident`);
+    }
+  }
+});
+
+test('S12: an unknown atomic note RPC outcome defers to recovery and never falls back to an unfenced note write', { timeout: 30000 }, async (t) => {
+  t.mock.method(console, 'log', () => undefined);
+  t.mock.method(console, 'warn', () => undefined);
+  let reply: PersistReply = () => Response.json(true);
+  // Recorded here because a thrown reply (network failure, timeout) never reaches the call log.
+  let persisted: Array<Record<string, unknown>> = [];
+  const f = await fixture(t, (url, _method, body) => {
     if (!isRpc(url, 'workflow_job_persist_note')) return undefined;
-    return missing ? Response.json({ code: 'PGRST202', message: 'Synthetic missing migration' }, { status: 404 }) : Response.json(false);
+    persisted.push(body as Record<string, unknown>);
+    return reply();
   });
-  for (const absent of [false, true]) {
-    f.reset(); missing = absent;
+  for (const [label, next] of UNKNOWN) {
+    f.reset(); reply = next; persisted = [];
     await processSummarizeJob('note-fence-lost', input());
-    const persisted = rpcCalls(f, 'workflow_job_persist_note');
-    assert.equal(persisted.length, 1);
-    assert.equal(persisted[0]!.body.p_generation, 1);
-    assert.equal(persisted[0]!.body.p_owner, JOB_INSTANCE_ID);
-    assert.equal(terminal(f, 'note-fence-lost'), undefined, 'unknown ownership does not mark the recording failed or completed');
-    assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note') && c.method !== 'GET'), 'no unfenced note fallback');
-    const persistedAt = indexOf(f, (c) => isRpc(c.url, 'workflow_job_persist_note'));
-    assert.ok(!f.state.calls.slice(persistedAt + 1).some((c) => isTable(c.url, 'user_memory') || isRpc(c.url, 'workflow_job_write_enrichment')),
-      'enrichment does not run after an unconfirmed insert; the earlier memory context read is allowed');
+    assert.equal(persisted.length, 1, `${label}: one fenced write, no retry in this execution`);
+    assert.deepEqual([persisted[0]!.p_owner, persisted[0]!.p_generation], [JOB_INSTANCE_ID, 1]);
+    assert.equal(terminal(f, 'note-fence-lost'), undefined, `${label}: neither failed nor completed`);
+    assert.ok(!f.state.calls.some((c) => isTable(c.url, 'note') && c.method !== 'GET'), `${label}: no unfenced note fallback`);
+    assert.ok(!f.state.calls.some((c) => (isTable(c.url, 'user_memory') && c.method !== 'GET') || isRpc(c.url, 'workflow_job_write_enrichment')),
+      `${label}: enrichment does not run after an unconfirmed insert; the earlier memory context read is allowed`);
+    assert.ok(!f.state.calls.some((c) => isTable(c.url, 'feedback_issues')), `${label}: no incident for an unknown outcome`);
   }
 });
 

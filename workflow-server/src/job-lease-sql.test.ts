@@ -581,3 +581,24 @@ test('S12 applies after the 2026-11 hardening migration in production order and 
   assert.deepEqual(await asRole(db, 'service_role', () => rpc('workflow_job_persist_note', args, 5000)), { data: false, error: null });
   assert.equal((await db.query<{ user_id: string; summary: string | null }>("select user_id, summary from public.note where id='victim-note'")).rows[0]?.user_id, 'victim');
 });
+
+test('S12 SQL: the lease store classifies a real RPC payload error as rejected and a refused write as lost', { timeout: 120000 }, async (t) => {
+  const db = await database({ s10: true, s12: true });
+  t.after(() => db.close());
+  const store = createJobLeaseStore(pgliteRpc(db), 'owner');
+  const service = <T>(run: () => PromiseLike<T>) => asRole(db, 'service_role', run);
+  const id = await insertJob(db, { noteId: 'classified-note' });
+  const claimed = await service(() => store.claim(id, 'start'));
+  assert.equal(claimed.kind, 'claimed');
+  const execution = executionFromClaim((claimed as { claim: JobClaim }).claim, { resumed: false, owner: 'owner' });
+  const note = { id: 'classified-note', user_id: 'fixture-user', summary: 'saved' };
+  // The RPC's own payload guard raises 22023: deterministic, so the caller fails the job.
+  const unsupportedField = await service(() => store.persistNote(execution, { ...note, unexpected: true }, 'insert'));
+  assert.deepEqual([unsupportedField.outcome, 'code' in unsupportedField ? unsupportedField.code : null], ['rejected', '22023']);
+  // Privilege: anon cannot execute the service-only RPC (42501), also deterministic.
+  const denied = await asRole(db, 'anon', () => store.persistNote(execution, note, 'insert'));
+  assert.deepEqual([denied.outcome, 'code' in denied ? denied.code : null], ['rejected', '42501']);
+  // Another user's note: the RPC answers false (the caller then reads the owner).
+  assert.deepEqual(await service(() => store.persistNote(execution, { ...note, user_id: 'someone-else' }, 'insert')), { outcome: 'lost' });
+  assert.deepEqual(await service(() => store.persistNote(execution, note, 'insert')), { outcome: 'ok' });
+});

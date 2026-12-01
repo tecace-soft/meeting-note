@@ -17,7 +17,7 @@ import { loadSummaryPrompt } from './promptLoaders.js';
 import { getOppositeTranscriptLanguage, loadTranscriptionSettings, transcribeOrReuseCheckpoint, translateTranscriptSegments } from './transcription.js';
 import { buildGeminiAttachmentParts, fallbackAttachmentSection, generateAttachmentSummarySection, parseAttachmentSection, summaryHasAttachmentSection } from './attachments.js';
 import type { SummarizeAudioInput, SummarizeAudioResult } from './types.js';
-import { NoteOwnershipConflictError } from './errors.js';
+import { NoteOwnershipConflictError, NotePersistRejectedError } from './errors.js';
 
 export function inferMeetingStartAt(recordingEndedAt: string | null, durationSeconds: number | null): string | null {
   if (!recordingEndedAt) return null;
@@ -46,6 +46,8 @@ export async function insertNote(input: {
   meetingAt: string | null;
   fileId: string | null;
   audioDurationSeconds: number | null;
+  // Selected summary language, for the user-visible message of a rejected fenced write.
+  language?: 'en' | 'ko';
 }, job: JobRef = null): Promise<void> {
   const notePayload = {
     transcription: input.transcriptText,
@@ -67,15 +69,22 @@ export async function insertNote(input: {
   };
   if (job && typeof job !== 'string') {
     if (job.lost) throw new JobLeaseLostError(job.jobId, job.generation, 'note persistence');
-    const outcome = await jobLeases.persistNote(job, notePayload, 'insert');
-    if (outcome !== 'ok') {
+    const persisted = await jobLeases.persistNote(job, notePayload, 'insert');
+    // Never fall back to an unfenced insert, whatever the outcome.
+    if (persisted.outcome === 'rejected') {
+      // Deterministic (bad payload or type, constraint, missing function or privilege): a rerun
+      // would pay again and fail the same way. The runner fails the job under the still-held
+      // fence and raises an incident.
+      throw new NotePersistRejectedError(input.language ?? 'en', persisted.code, persisted.message);
+    }
+    if (persisted.outcome !== 'ok') {
       // The RPC also answers false when the note id belongs to another user (DEC-0027 F3).
       // That is terminal, not a lost lease: the runner fails the job under the still-held
       // fence and raises an incident instead of leaving it to be re-claimed.
-      if (outcome === 'lost') await assertNoteNotForeign(input.noteId, input.userId);
-      // Never fall back to an unfenced insert, including a missing migration or unknown DB outcome.
+      if (persisted.outcome === 'lost') await assertNoteNotForeign(input.noteId, input.userId);
+      // A timeout, network error or real fence mismatch is an unknown outcome: defer to recovery.
       job.lost = true;
-      throw new JobLeaseLostError(job.jobId, job.generation, `note persistence (${outcome}); deferred for recovery`);
+      throw new JobLeaseLostError(job.jobId, job.generation, `note persistence (${persisted.outcome}); deferred for recovery`);
     }
     return;
   }
@@ -332,6 +341,7 @@ export async function runSummarizeAudio(input: SummarizeAudioInput, job: JobRef 
     meetingAt: meetingStartAt,
     fileId: input.fileId,
     audioDurationSeconds,
+    language: input.language,
   }, job);
   // A fenced persist already proved the owner atomically (the RPC compares the stored
   // note's user_id with the job's under the job row lock); this read is kept as the

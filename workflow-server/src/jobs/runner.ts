@@ -6,7 +6,7 @@ import { isDraining, registerExecution, ServerDrainingError, outsideExecution } 
 // jobs/lease and ops modules only (never index.ts or routes).
 import { raiseIncident } from '../ops/incidents.js';
 import type { SummarizeAudioInput, SummarizeAudioResult } from '../pipeline/types.js';
-import { AudioUnavailableError, NoSpeechDetectedError, NoteOwnershipConflictError, redactSignedUrls } from '../pipeline/errors.js';
+import { AudioUnavailableError, NoSpeechDetectedError, NoteOwnershipConflictError, NotePersistRejectedError, redactSignedUrls } from '../pipeline/errors.js';
 import { runSummarizeAudio } from '../pipeline/summarize.js';
 import { finalizeNoteMemory } from '../pipeline/finalize.js';
 import { updateWorkflowJob, JOB_HEARTBEAT_INTERVAL_MS, type JobRef } from './store.js';
@@ -184,6 +184,15 @@ async function runJobSteps(job: string | JobExecution, input: SummarizeAudioInpu
         title: 'Summarize job named a note owned by another user',
         error,
         context: { jobId, noteId: input.noteId, userId: input.userId },
+      });
+    } else if (error instanceof NotePersistRejectedError) {
+      // Terminal: the database rejected the fenced note write deterministically, so a rerun
+      // would pay again and fail the same way. Nothing was written to the note.
+      console.error(`Workflow job ${jobId} stopped: the note write was rejected (${error.code}); the recording is kept.`);
+      void raiseIncident({
+        title: 'Summarize job note write was rejected by the database',
+        error: new Error(`workflow_job_persist_note rejected (${error.code}): ${redactSignedUrls(error.detail).slice(0, 300)}`),
+        context: { jobId, noteId: input.noteId, userId: input.userId, code: error.code },
       });
     } else {
       console.error(`Workflow job ${jobId} failed:`, error);

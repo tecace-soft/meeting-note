@@ -106,6 +106,24 @@ export function isMissingS10Schema(error: RpcError | null | undefined): boolean 
   return Boolean(error && ['PGRST202', '42883', '42703', 'PGRST204'].includes(String(error.code ?? '')));
 }
 
+// An RPC error that the same call will hit again: a SQLSTATE in class 22 (data exception),
+// 23 (integrity constraint) or 42 (syntax, undefined object, insufficient privilege 42501),
+// or a function or column missing from the schema (PGRST202/PGRST204, which also covers
+// 'unsupported'). Only a full five-character SQLSTATE counts: supabase-js reports a fetch
+// failure with the thrown error's code, and DOMException codes (AbortError 20, TimeoutError
+// 23) are not SQLSTATEs. Anything else (timeout, network, 5xx, serialization, deadlock,
+// statement timeout) is an unknown outcome.
+export function isDeterministicRpcError(error: RpcError | null | undefined): boolean {
+  if (!error) return false;
+  const code = String(error.code ?? '');
+  return isMissingS10Schema(error) || /^(22|23|42)[0-9A-Z]{3}$/.test(code);
+}
+
+// The atomic note write's outcome. 'rejected' is a deterministic error (see above): retrying
+// cannot succeed, so the caller fails the job instead of deferring it. 'error' stays an
+// unknown outcome and 'lost' an answer of false (fence or ownership mismatch).
+export type PersistNoteOutcome = { outcome: 'ok' | 'lost' | 'error' } | { outcome: 'rejected'; code: string; message: string };
+
 const PRE_S10_STAGES = new Set(['queued', 'loading inputs']);
 
 export function executionFromClaim(claim: JobClaim, options: { resumed: boolean; owner?: string }): JobExecution {
@@ -191,9 +209,14 @@ export function createJobLeaseStore(rpc: JobLeaseRpc, owner: string = JOB_INSTAN
       const { data, error } = await call('workflow_job_release', fence(execution));
       return fenced(error, data === true);
     },
-    async persistNote(execution: JobExecution, note: Record<string, unknown>, mode: 'insert' | 'diarization'): Promise<FencedOutcome> {
+    async persistNote(execution: JobExecution, note: Record<string, unknown>, mode: 'insert' | 'diarization'): Promise<PersistNoteOutcome> {
       const { data, error } = await call('workflow_job_persist_note', { ...fence(execution), p_note: note, p_mode: mode });
-      return fenced(error, data === true);
+      if (error) {
+        return isDeterministicRpcError(error)
+          ? { outcome: 'rejected', code: String(error.code ?? ''), message: error.message }
+          : { outcome: 'error' };
+      }
+      return { outcome: data === true ? 'ok' : 'lost' };
     },
     async writeEnrichment(execution: JobExecution, kind: 'memory' | 'insight', payload: Record<string, unknown>): Promise<FencedOutcome> {
       const { data, error } = await call('workflow_job_write_enrichment', { ...fence(execution), p_kind: kind, p_payload: payload });

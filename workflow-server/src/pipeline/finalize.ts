@@ -157,10 +157,12 @@ async function applyNamedSpeakers(
   if (execution) {
     // Fenced (S12): the RPC writes only under this job's live lease, only to the job owner's
     // note and only when the diarization is still the one we read (no manual edit lost).
-    const outcome = execution.lost ? 'lost' : await jobLeases.persistNote(execution, {
+    const persisted = execution.lost ? { outcome: 'lost' as const } : await jobLeases.persistNote(execution, {
       id: noteId, user_id: userId, diarization: namedSegments, diarization_before: segments,
     }, 'diarization');
-    if (outcome !== 'ok') throw new JobLeaseLostError(execution.jobId, execution.generation, 'speaker enrichment');
+    // A deterministic rejection is a failed enrichment step, not a lost lease (later steps go on).
+    if (persisted.outcome === 'rejected') throw new Error(`Speaker naming write was rejected (${persisted.code}).`);
+    if (persisted.outcome !== 'ok') throw new JobLeaseLostError(execution.jobId, execution.generation, 'speaker enrichment');
   }
   // Unfenced fallback (synchronous route, pre-S10 job): scoped to the owner (DEC-0027).
   const { error: updateError } = execution
