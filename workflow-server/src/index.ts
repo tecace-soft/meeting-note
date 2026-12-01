@@ -1,6 +1,6 @@
 import './config/loadEnv.js';
 import { resetDrain } from './runtime/executionScope.js';
-import { createGracefulStop } from './runtime/shutdown.js';
+import { createGracefulStop, runEachStop } from './runtime/shutdown.js';
 import { raiseIncident } from './ops/incidents.js';
 import { handleWorkflowRequest } from './http/router.js';
 import { supabase } from './db/supabaseClient.js';
@@ -59,7 +59,7 @@ export function startServer(options: { port?: number; host?: string; dispatcher?
   let cleaned = false;
   const stopWorkers = () => {
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = undefined; }
-    for (const stopWorker of workerStops.splice(0)) stopWorker();
+    runEachStop(workerStops.splice(0));
   };
   const cleanup = () => {
     if (cleaned) return;

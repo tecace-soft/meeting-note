@@ -160,3 +160,39 @@ test('S12: a stalled DB handoff cannot exceed the shutdown bound', { timeout: 50
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(cleanupCount, 1, 'late cleanup is idempotent');
 });
+
+// Review L5: a worker stop that throws cannot skip the other stops or the shutdown deadline.
+test('S12: a throwing worker stop neither skips the other stops nor the shutdown deadline', { timeout: 5000 }, async (t) => {
+  t.mock.method(console, 'warn', () => undefined);
+  const { createServer } = await import('node:http');
+  const { createGracefulStop, runEachStop } = await import('./runtime/shutdown.js');
+  const { resetDrain } = await import('./runtime/executionScope.js');
+  resetDrain();
+  t.after(() => resetDrain());
+  const stopped: string[] = [];
+  runEachStop([() => { stopped.push('delivery'); throw new Error('Fixture stop failure'); }, () => { stopped.push('extraction'); }]);
+  assert.deepEqual(stopped, ['delivery', 'extraction'], 'every worker stop runs');
+  // An open request keeps server.close() from finishing, so only the deadline can end the stop.
+  const http = createServer(() => undefined);
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  const address = http.address();
+  if (!address || typeof address === 'string') throw new Error('Missing test address');
+  const requested = once(http, 'request');
+  const request = fetch(`http://127.0.0.1:${address.port}`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+  await requested;
+  let cleanupCount = 0;
+  let destroyed = false;
+  const stop = createGracefulStop({ server: http, deadlineMs: 30,
+    stopWorkers: () => { throw new Error('Fixture stopWorkers failure'); },
+    cleanup: () => { cleanupCount += 1; }, closeDispatcher: async () => undefined,
+    destroyDispatcher: async () => { destroyed = true; },
+  });
+  const started = performance.now();
+  await stop();
+  assert.ok(performance.now() - started < 1000, 'the deadline still ends the shutdown');
+  assert.equal(destroyed, true, 'the deadline path ran');
+  assert.equal(cleanupCount, 1);
+  assert.equal(await request, null, 'the open request is closed at the deadline');
+});

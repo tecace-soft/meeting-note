@@ -4,6 +4,16 @@ import { jobLeases } from '../jobs/lease.js';
 
 // Andrew confirmed Render's grace is at least 30 s on 2026-10-29.
 export const SHUTDOWN_DEADLINE_MS = 20_000;
+
+// Runs every stop function even when one throws, so a failing worker cannot skip the
+// others or, through stop(), the shutdown deadline.
+export function runEachStop(stops: Iterable<() => void>): void {
+  for (const stop of stops) {
+    try { stop(); } catch (error) {
+      console.warn(`A worker stop failed during shutdown; continuing. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
 export function createGracefulStop(options: {
   server: Server;
   stopWorkers: () => void;
@@ -16,7 +26,8 @@ export function createGracefulStop(options: {
   return () => {
     if (stopping) return stopping;
     beginDrain();
-    options.stopWorkers();
+    // A throwing stop must not prevent the deadline timer below from being armed.
+    runEachStop([options.stopWorkers]);
     const executions = interruptExecutions();
     stopping = new Promise<void>((resolve) => {
       let finished = false;
