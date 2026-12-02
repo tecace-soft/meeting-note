@@ -2173,7 +2173,7 @@ const TranscriptionSummary: React.FC = () => {
                     <button
                       type="button"
                       onClick={async () => {
-                        if (await confirmDiscardRecording()) discardRecording();
+                        if (await confirmDiscardRecording()) void discardRecording();
                       }}
                       className="rounded-lg px-4 py-2 text-sm font-medium"
                       style={{ backgroundColor: 'var(--bg-secondary)', color: 'var(--text-secondary)' }}
