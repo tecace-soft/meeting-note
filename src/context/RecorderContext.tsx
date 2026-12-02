@@ -278,6 +278,17 @@ async function clearPersistedRecordingOrThrow(): Promise<void> {
   });
 }
 
+// Discard must never wipe another account's local backup (shared browser). Reads the slot
+// first and skips the clear when it belongs to a different user.
+async function clearOwnLocalBackupOrThrow(currentUserId: string | undefined): Promise<void> {
+  const existing = await getSession().catch((error) => {
+    console.error('Could not read the local recording session before clearing:', error);
+    return undefined;
+  });
+  if (existing && isForeignSession(existing, currentUserId)) return;
+  await clearPersistedRecordingOrThrow();
+}
+
 async function clearPersistedRecording(): Promise<void> {
   await clearPersistedRecordingOrThrow().catch((error) => {
     console.error('Could not clear the local recording backup:', error);
@@ -502,6 +513,7 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const wakeLockKeepAliveIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recordingSessionRef = useRef<RecoverableRecordingSession | null>(null);
   const recordedSessionRef = useRef<RecoverableRecordingSession | null>(null);
+  const pendingClearRef = useRef<Promise<void>>(Promise.resolve());
   const chunkIndexRef = useRef(0);
   // Guards the 2-hour auto-stop so it fires exactly once per recording.
   const autoStopFiredRef = useRef(false);
@@ -607,17 +619,31 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   // Awaits both deletes (each attempted once, no retries) and reports which one failed.
-  const clearDraftBackups = useCallback(async (
+  // Runs are serialized through pendingClearRef so startRecording can wait for a late clear
+  // instead of having it wipe the new recording.
+  const clearDraftBackups = useCallback((
     session: RecoverableRecordingSession | null
   ): Promise<{ localOk: boolean; cloudOk: boolean }> => {
-    const [local, cloud] = await Promise.allSettled([
-      clearPersistedRecordingOrThrow(),
-      deleteCloudDraft(session),
-    ]);
-    if (local.status === 'rejected') console.error('Could not clear the local recording backup:', local.reason);
-    if (cloud.status === 'rejected') console.error('Could not delete the cloud recording backup:', cloud.reason);
-    return { localOk: local.status === 'fulfilled', cloudOk: cloud.status === 'fulfilled' };
-  }, []);
+    const run = pendingClearRef.current.then(async () => {
+      const [local, cloud] = await Promise.allSettled([
+        clearOwnLocalBackupOrThrow(user?.id),
+        deleteCloudDraft(session),
+      ]);
+      if (local.status === 'rejected') console.error('Could not clear the local recording backup:', local.reason);
+      if (cloud.status === 'rejected') console.error('Could not delete the cloud recording backup:', cloud.reason);
+      return { localOk: local.status === 'fulfilled', cloudOk: cloud.status === 'fulfilled' };
+    });
+    pendingClearRef.current = run.then(() => undefined);
+    return run;
+  }, [user?.id]);
+
+  // Always unblocks recording (startRecording overwrites the single local slot anyway) and
+  // reports what could not be deleted.
+  const applyClearResult = useCallback(({ localOk, cloudOk }: { localOk: boolean; cloudOk: boolean }) => {
+    setRecoverableSession(null);
+    if (!localOk) setRecorderError(t('discardRecordingFailed'));
+    else if (!cloudOk) setRecorderError(t('discardCloudCopyFailed'));
+  }, [t]);
 
   const finalizeRecording = useCallback(async (fallbackMimeType?: string) => {
     const session = recordingSessionRef.current;
@@ -684,6 +710,8 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       recordingLockReleaseRef.current = lockRelease;
       clearPlayback();
       startScreenWakeLockKeepAlive();
+      // A discard still running must finish first, or its late clear would wipe this recording.
+      await pendingClearRef.current;
       await clearPersistedRecording();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -891,12 +919,9 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRecordingAutoStopped(false);
     recordedSessionRef.current = null;
     if (options?.discardDraft) {
-      void clearDraftBackups(sessionToDelete).then(({ localOk, cloudOk }) => {
-        if (localOk) setRecoverableSession(null);
-        if (!localOk || !cloudOk) setRecorderError(t('discardRecordingFailed'));
-      });
+      void clearDraftBackups(sessionToDelete).then(applyClearResult);
     }
-  }, [clearDraftBackups, clearPlayback, recoverableSession, t]);
+  }, [applyClearResult, clearDraftBackups, clearPlayback, recoverableSession]);
 
   const discardRecording = useCallback(async () => {
     const sessionToDelete = recordingSessionRef.current ?? recordedSessionRef.current ?? recoverableSession;
@@ -921,12 +946,10 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     recordingLockReleaseRef.current = null;
     void releaseScreenWakeLock();
     clearRecording();
-    const { localOk, cloudOk } = await clearDraftBackups(sessionToDelete);
-    // Keep the card only if the local backup is still there, so Discard can be retried. A failed
-    // cloud delete is reported but must not block recording again.
-    if (localOk) setRecoverableSession(null);
-    if (!localOk || !cloudOk) setRecorderError(t('discardRecordingFailed'));
-  }, [clearDraftBackups, clearRecording, recoverableSession, releaseScreenWakeLock, t]);
+    // Hide the card at once so recording is never blocked while the deletes run.
+    setRecoverableSession(null);
+    applyClearResult(await clearDraftBackups(sessionToDelete));
+  }, [applyClearResult, clearDraftBackups, clearRecording, recoverableSession, releaseScreenWakeLock]);
 
   const recoverRecording = useCallback(async () => {
     const localSession = recoverableSession ? undefined : await getSession().catch((error) => {
@@ -935,7 +958,10 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
     const session = recoverableSession
       ?? (localSession && !isForeignSession(localSession, user?.id) ? localSession : undefined);
-    if (!session) return;
+    if (!session) {
+      if (localSession) setRecorderError(t('recoverRecordingFailed'));
+      return;
+    }
     const localChunks = await getChunks(session.id).catch((error) => {
       console.error('Could not read local recording chunks:', error);
       return [] as Blob[];
@@ -1013,8 +1039,9 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return undefined;
       });
       if (cancelled || recordingSessionRef.current) return;
-      // A session saved by another account is ignored (not offered, not deleted) so a shared
-      // browser never exposes or destroys someone else's recording.
+      // A session saved by another account is ignored (not offered, not deleted by Discard) so a
+      // shared browser never exposes or destroys someone else's recording. A new recording by the
+      // current user still overwrites the single local slot.
       if (localSession?.chunkCount && !isForeignSession(localSession, user?.id)) {
         const chunkRows = await getChunkRows(localSession.id).catch((error) => {
           console.error('Could not read local recording chunks:', error);
@@ -1025,12 +1052,17 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setRecoverableSession(localSession);
           return;
         }
-        // Session row without any chunk rows: nothing to recover, so drop the empty backup.
-        if (chunkRows) await clearPersistedRecording();
+        // Session row without any chunk rows: nothing to recover, so drop the empty backup
+        // (unless a recording started in the meantime and owns the slot now).
+        if (chunkRows && !recordingSessionRef.current) await clearPersistedRecording();
       }
       if (!user?.id) return;
-      const cloudSession = await getLatestCloudDraft(user.id).catch(() => null);
-      if (!cancelled && cloudSession?.chunkCount) setRecoverableSession(cloudSession);
+      const cloudSession = await getLatestCloudDraft(user.id).catch((error) => {
+        console.error('Could not look up the cloud recording backup:', error);
+        return null;
+      });
+      if (cancelled || recordingSessionRef.current || recordedSessionRef.current) return;
+      if (cloudSession?.chunkCount) setRecoverableSession(cloudSession);
     })();
     return () => {
       cancelled = true;
