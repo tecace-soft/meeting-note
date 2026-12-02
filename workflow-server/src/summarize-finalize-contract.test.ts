@@ -55,6 +55,7 @@ function fakeDb(t: test.TestContext, handler: DbHandler = () => undefined, trace
       in: (column: string, value: unknown) => { call.filters.push(['in', column, value]); return chain; },
       order: () => chain,
       limit: () => chain,
+      abortSignal: () => chain,
       maybeSingle: finish,
       single: finish,
       then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) => finish().then(resolve, reject),
@@ -798,5 +799,46 @@ test('autoIdentifySpeakersAtIngest only names the single anonymous speaker after
     assert.ok(calls.some((c) => c.table === 'note' && c.op === 'update'), 'diarization written');
     assert.ok(!calls.some((c) => c.table === 'note_insight'), 'no insight row without an extraction');
     assert.equal(log.mock.calls.at(-1)?.arguments[0], 'Auto-named 1 speaker(s) for note n1: Andrew');
+  });
+});
+
+// Decision graph step inside S12 finalize (DEC-0027): it extracts only a note stored under
+// the job user, and an execution whose fenced step lost its lease starts nothing more.
+test('finalizeNoteMemory runs the decision graph only for the job user\'s note and never after a lost lease', async (t) => {
+  const previous = env.decisionGraphEnabled;
+  env.decisionGraphEnabled = true;
+  t.after(() => { env.decisionGraphEnabled = previous; });
+  const boundary = (st: test.TestContext, owner: string) => {
+    const calls = fakeDb(st, (call) => {
+      if (call.table === 'user_memory' && call.op === 'select') return { data: { memory: { version: 2, items: [] }, processed_note_ids: ['n1'] } };
+      if (call.table === 'note' && call.op === 'select') return { data: { id: 'n1', user_id: owner, name: 'Fixture', transcription: '', diarization: soloSegments } };
+      if (call.table === 'mn_extraction_runs' && call.op === 'select') return { data: [] };
+      return undefined;
+    });
+    fakeGemini(st, () => ({ status: 400, error: 'Fixture model failure' }));
+    return calls;
+  };
+  const decisionCalls = (calls: DbCall[]) => calls.filter((c) => c.table.startsWith('mn_'));
+  await t.test('the job user\'s note reaches the extraction run bookkeeping', async (st) => {
+    quiet(st);
+    const calls = boundary(st, 'u1');
+    await finalizeNoteMemory(baseInput({ userName: '' }), soloSegments);
+    assert.ok(decisionCalls(calls).length > 0, 'the decision graph ran');
+  });
+  await t.test('a note stored under another owner is skipped before any decision-graph read or write', async (st) => {
+    const { log } = quiet(st);
+    const calls = boundary(st, 'someone-else');
+    await finalizeNoteMemory(baseInput({ userName: '' }), soloSegments);
+    assert.equal(decisionCalls(calls).length, 0);
+    assert.ok(log.mock.calls.some((c) => String(c.arguments[0]).includes('skipped (note owner mismatch)')), 'logged as skipped');
+  });
+  await t.test('a lost lease in a fenced step stops the decision graph', async (st) => {
+    quiet(st);
+    const calls = boundary(st, 'u1');
+    const lost = { jobId: 'j1', owner: 'fixture-owner', generation: 1, attempt: 1, resumed: false, unknownPriorSubmission: null, lost: true } as unknown as Parameters<typeof finalizeNoteMemory>[2];
+    const complete = await finalizeNoteMemory(baseInput({ userName: 'Andrew' }), soloSegments, lost);
+    assert.equal(complete, false);
+    assert.equal(decisionCalls(calls).length, 0, 'no decision-graph call after the lease was lost');
+    assert.ok(!calls.some((c) => c.table === 'note' && c.op !== 'select'), 'no unfenced note write');
   });
 });

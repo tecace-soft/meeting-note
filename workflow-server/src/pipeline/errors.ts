@@ -29,6 +29,28 @@ export class NoteOwnershipConflictError extends HttpError {
   }
 }
 
+// Thrown when the database rejects the job's atomic note write with a deterministic error
+// (a bad payload or column type, a constraint, a missing function or privilege). Rerunning
+// would pay for the transcript and summary again and hit the same error, so the job fails
+// once with this localized message and an ops incident. `code` (SQLSTATE or PostgREST code)
+// and `detail` are for logs and the incident only. The recording itself is untouched.
+export class NotePersistRejectedError extends Error {
+  readonly code: string;
+  readonly detail: string;
+  constructor(language: 'en' | 'ko', code: string, detail: string) {
+    super(notePersistRejectedMessage(language));
+    this.name = 'NotePersistRejectedError';
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+export function notePersistRejectedMessage(language: 'en' | 'ko'): string {
+  return language === 'ko'
+    ? '서버 문제로 요약을 저장하지 못했어요. 녹음은 그대로 남아 있으니 잠시 뒤 요약을 다시 시작해 주세요.'
+    : 'The summary could not be saved because of a server problem. Your recording is still saved; please start the summary again later.';
+}
+
 // User-facing message for a no-speech recording, in the selected summary
 // language. Shown verbatim to the user (mobile processing screen, web job
 // poll), so it must read as guidance, never as an internal error string.

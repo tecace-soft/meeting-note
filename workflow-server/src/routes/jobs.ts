@@ -1,3 +1,4 @@
+import { isDraining, ServerDrainingError } from '../runtime/executionScope.js';
 // Summarize job routes: the synchronous /summarize-audio route, job creation for web
 // (/summarize-audio/jobs) and Android multipart uploads (/android/recordings/jobs), and
 // job status reads. Starts runs through jobs/runner.ts; imports pipeline, jobs and http
@@ -39,6 +40,7 @@ async function summarizeAudio(req: IncomingMessage, res: ServerResponse): Promis
   if (tokenUserId !== input.userId) throw new Error('Authenticated user does not match request userId.');
   await assertNoteIdAvailableFor(input.userId, input.noteId);
 
+  if (isDraining()) throw new ServerDrainingError();
   const result = await runSummarizeAudio(input);
   sendJson(res, 200, result);
   // Enrich after responding so the web client isn't held behind memory/speaker-ID calls.
@@ -80,6 +82,7 @@ async function createSummarizeJob(req: IncomingMessage, res: ServerResponse): Pr
     return;
   }
 
+  if (isDraining()) throw new ServerDrainingError();
   const { data, error } = await supabase.from('workflow_job').insert({
     user_id: input.userId,
     note_id: input.noteId,
@@ -160,6 +163,8 @@ async function createAndroidRecordingJob(req: IncomingMessage, res: ServerRespon
       promptId: upload.fields.promptId,
       userId: tokenUserId,
     });
+    // The last drain check: refuse before anything is stored.
+    if (isDraining()) throw new ServerDrainingError();
     const { storagePath, signedUrl } = await uploadAndroidAudioToStorage({
       userId: tokenUserId,
       noteId,
@@ -193,6 +198,10 @@ async function createAndroidRecordingJob(req: IncomingMessage, res: ServerRespon
       attachments: [],
       language: upload.fields.language === 'ko' ? 'ko' : 'en',
     };
+    // No drain check from here on: the audio and its file row are already stored, so a 503
+    // would orphan them and the client's retry would upload a duplicate. The queued row is
+    // durable; during a drain processSummarizeJob does not start it and the next instance's
+    // sweep picks it up.
     const { data, error } = await supabase.from('workflow_job').insert({
       user_id: tokenUserId,
       note_id: noteId,

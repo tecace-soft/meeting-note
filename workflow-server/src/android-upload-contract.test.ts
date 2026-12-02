@@ -144,3 +144,64 @@ test('T1-10a Android upload route contract (multipart, limits, storage, errors)'
     assert.equal(failed.status, 500, failed.text);
   });
 });
+
+// S12 drain (review L2): the route refuses before anything is stored, but once the audio and
+// its file row are stored it always inserts the durable queued job (a 503 there would orphan
+// the upload and the client retry would store a duplicate). The draining instance does not
+// start the job; the next instance's sweep does.
+test('S12: the Android route refuses before the upload during a drain and keeps an upload that finished', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  t.mock.method(console, 'warn', () => undefined);
+  const { beginDrain, resetDrain } = await import('./runtime/executionScope.js');
+  resetDrain();
+  t.after(() => resetDrain());
+  const f = await workflowFixture();
+  t.after(() => f.close());
+  let drainOn: 'upload' | 'prompt' | null = null;
+  let uploads = 0;
+  const fixtureFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.hostname === 'supabase.invalid' && url.pathname.startsWith('/storage/v1/object/meeting-recordings/')) {
+      uploads += 1;
+      // SIGTERM lands while the upload is in flight.
+      if (drainOn === 'upload') beginDrain();
+    }
+    // SIGTERM lands after the router's own check, while the route resolves the prompt.
+    if (drainOn === 'prompt' && url.hostname === 'supabase.invalid' && url.pathname === '/rest/v1/summary_prompt') beginDrain();
+    return fixtureFetch(input, init);
+  });
+  const token = `fixture.${Buffer.from(JSON.stringify({ oid: USER, tid: f.state.tenant })).toString('base64url')}.fixture`;
+  const send = async () => {
+    const r = await fetch(f.base + '/android/recordings/jobs', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': `multipart/form-data; boundary=${BOUNDARY}` },
+      body: new Uint8Array(multipart([audio(), { name: 'promptId', value: 'fixture-prompt' }])) });
+    return { status: r.status, retryAfter: r.headers.get('retry-after'), body: await r.json() as Record<string, any> };
+  };
+  const posted = (path: string) => f.state.calls.filter((c) => c.url.pathname === path && c.method === 'POST');
+
+  await t.test('an upload that finished during the drain still gets its durable job (202), not a 503', async () => {
+    f.reset(); uploads = 0; resetDrain(); drainOn = 'upload';
+    const r = await send();
+    assert.equal(r.status, 202, JSON.stringify(r.body));
+    assert.equal(uploads, 1);
+    assert.equal(posted('/rest/v1/file').length, 1, 'one file row');
+    const jobs = posted('/rest/v1/workflow_job');
+    assert.equal(jobs.length, 1, 'the queued job row is inserted');
+    assert.equal(jobs[0]!.body.status, 'queued');
+    assert.equal(jobs[0]!.body.note_id, r.body.noteId);
+    // The route started processSummarizeJob without awaiting it; give it time to (not) claim.
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    assert.ok(!f.state.calls.some((c) => c.url.pathname === '/rest/v1/rpc/workflow_job_claim'), 'the draining instance does not start it');
+  });
+
+  await t.test('a drain that began before the upload refuses with 503 and stores nothing', async () => {
+    f.reset(); uploads = 0; resetDrain(); drainOn = 'prompt';
+    const r = await send();
+    assert.equal(r.status, 503, JSON.stringify(r.body));
+    assert.equal(r.retryAfter, '5');
+    assert.equal(r.body.code, 'SERVER_DRAINING');
+    assert.equal(uploads, 0, 'no audio is stored');
+    assert.equal(posted('/rest/v1/file').length, 0, 'no file row');
+    assert.equal(posted('/rest/v1/workflow_job').length, 0, 'no job row');
+  });
+});

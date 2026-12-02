@@ -1,3 +1,5 @@
+import { assertExecutionActive } from '../runtime/executionScope.js';
+import { jobLeases, JobLeaseLostError, type JobExecution } from '../jobs/lease.js';
 // Post-completion finalize stage: folds the note into the owner's personal memory and
 // names a solo recording's speaker at ingest (F5.1), refreshing note_insight. Runs after
 // the job is marked completed and never throws. Imports shared config, db and memory
@@ -17,14 +19,20 @@ import type { SummarizeAudioInput } from './types.js';
 // is sent, so the user sees the summary without waiting on these extra Gemini calls.
 // Guaranteed non-throwing: each step is best-effort and the whole body is guarded, so a
 // caller can await or fire-and-forget it without risk of an unhandled rejection.
-export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: TranscriptSegment[]): Promise<void> {
+export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: TranscriptSegment[], execution?: JobExecution): Promise<boolean> {
+  let complete = true;
+  // A fenced step that lost its lease stops every later write of this execution.
+  let leaseLost = false;
   try {
+    assertExecutionActive();
+    const writeEnrichment = execution ? fencedEnrichmentWriter(execution) : undefined;
     const transcriptText = formatTranscriptText(segments, 'original');
     // Fold into personal memory + write the note_insight index. Idempotent:
     // foldNoteIntoMemory skips already-folded notes, so a retry never double-counts.
     try {
       const fold = await foldNoteIntoMemory({
         supabase,
+        writeEnrichment,
         apiKey: env.geminiApiKey,
         userId: input.userId,
         noteId: input.noteId,
@@ -34,8 +42,11 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
         // names instead of "" (transcript labels are generic "Speaker A/B" at this stage).
         speakerContext: input.speakerContext || null,
       });
+      complete = complete && fold.complete;
       console.log(`Memory fold note=${input.noteId} items=${fold.memoryItemCount} insight=${fold.insightWritten} skipped=${fold.skipped}`);
     } catch (memoryError) {
+      complete = false;
+      if (memoryError instanceof JobLeaseLostError) leaseLost = true;
       console.warn(`Memory fold failed for note ${input.noteId}:`, memoryError);
     }
 
@@ -48,18 +59,28 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
         userId: input.userId,
         selfName: input.userName ?? null,
         segments,
+        execution,
       });
     } catch (identifyError) {
+      complete = false;
+      if (identifyError instanceof JobLeaseLostError) leaseLost = true;
       console.warn(`Auto speaker identify failed for note ${input.noteId}:`, identifyError);
     }
 
     // Decision Graph Job A (docs/decision-graph.md). Feature-flagged, off by default. Runs last
     // so it sees any speaker names applied above; reads the note from the DB itself.
-    if (env.decisionGraphEnabled) {
+    // Not lease-fenced: it has its own run lease and idempotency (mn_extraction_runs), writes
+    // only under the stored note's owner, and its completion is tracked there (with
+    // run_decision_backfill as the re-run path), not in postprocessing_status. It follows the
+    // same stop rules as the fenced steps: nothing new once this execution is cancelled by a
+    // drain or its lease is known lost, and it skips a note the job user does not own.
+    if (env.decisionGraphEnabled && !leaseLost && !execution?.lost) {
+      assertExecutionActive();
       const outcome = await runDecisionExtraction({
         supabase,
         apiKey: env.geminiApiKey,
         noteId: input.noteId,
+        ownerId: input.userId,
         model: env.decisionGraphModel,
         // The recorder's own zone when the client sent one; the note-name prefix wins anyway.
         timeZone: typeof input.userTimeZone === 'string' && input.userTimeZone.trim() ? input.userTimeZone.trim() : env.decisionGraphTimeZone,
@@ -72,8 +93,10 @@ export async function finalizeNoteMemory(input: SummarizeAudioInput, segments: T
       }
     }
   } catch (finalizeError) {
+    complete = false;
     console.warn(`finalizeNoteMemory failed for note ${input.noteId}:`, finalizeError);
   }
+  return complete;
 }
 
 // F5.1: at ingest, auto-name speakers ONLY in the reliable SINGLE-speaker case (a solo
@@ -92,6 +115,7 @@ export async function autoIdentifySpeakersAtIngest(input: {
   userId: string;
   selfName: string | null;
   segments: TranscriptSegment[];
+  execution?: JobExecution;
 }): Promise<void> {
   if (!env.geminiApiKey) return;
   const { noteId, userId, selfName, segments } = input;
@@ -104,7 +128,7 @@ export async function autoIdentifySpeakersAtIngest(input: {
   // call entirely. Needs the owner's name; without it we leave the label for a manual rename.
   if (anonLabels.length === 1) {
     if (!selfName?.trim()) return;
-    await applyNamedSpeakers(noteId, userId, segments, new Map([[anonLabels[0], selfName.trim()]]));
+    await applyNamedSpeakers(noteId, userId, segments, new Map([[anonLabels[0], selfName.trim()]]), input.execution);
     return;
   }
 
@@ -122,24 +146,51 @@ async function applyNamedSpeakers(
   userId: string,
   segments: TranscriptSegment[],
   nameByLabel: Map<string, string>,
+  execution?: JobExecution,
 ): Promise<void> {
   if (nameByLabel.size === 0) return;
   const namedSegments = segments.map((seg) => {
     const name = nameByLabel.get(seg.speaker);
     return name ? { ...seg, speaker: name } : seg;
   });
-  const { error: updateError } = await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId).eq('user_id', userId);
+  assertExecutionActive();
+  if (execution) {
+    // Fenced (S12): the RPC writes only under this job's live lease, only to the job owner's
+    // note and only when the diarization is still the one we read (no manual edit lost).
+    const persisted = execution.lost ? { outcome: 'lost' as const } : await jobLeases.persistNote(execution, {
+      id: noteId, user_id: userId, diarization: namedSegments, diarization_before: segments,
+    }, 'diarization');
+    // A deterministic rejection is a failed enrichment step, not a lost lease (later steps go on).
+    if (persisted.outcome === 'rejected') throw new Error(`Speaker naming write was rejected (${persisted.code}).`);
+    if (persisted.outcome !== 'ok') throw new JobLeaseLostError(execution.jobId, execution.generation, 'speaker enrichment');
+  }
+  // Unfenced fallback (synchronous route, pre-S10 job): scoped to the owner (DEC-0027).
+  const { error: updateError } = execution
+    ? { error: null }
+    : await supabase.from('note').update({ diarization: namedSegments }).eq('id', noteId).eq('user_id', userId);
   if (updateError) {
     console.warn(`Diarization update failed for note ${noteId}: ${updateError.message}`);
     return;
   }
-  await extractAndStoreInsight({
+  const insight = await extractAndStoreInsight({
     supabase,
+    writeEnrichment: execution ? fencedEnrichmentWriter(execution) : undefined,
     apiKey: env.geminiApiKey,
     userId,
     noteId,
     transcript: formatTranscriptText(namedSegments, 'original'),
     speakerContext: buildSpeakerContextFromSegments(namedSegments),
   });
+  if (!insight.ok && execution) throw new Error('Speaker insight enrichment did not finish.');
   console.log(`Auto-named ${nameByLabel.size} speaker(s) for note ${noteId}: ${Array.from(nameByLabel.values()).join(', ')}`);
+}
+
+function fencedEnrichmentWriter(execution: JobExecution) {
+  return async (kind: 'memory' | 'insight', payload: Record<string, unknown>): Promise<boolean> => {
+    assertExecutionActive();
+    if (execution.lost) throw new JobLeaseLostError(execution.jobId, execution.generation, 'enrichment');
+    const outcome = await jobLeases.writeEnrichment(execution, kind, payload);
+    if (outcome !== 'ok') throw new JobLeaseLostError(execution.jobId, execution.generation, `enrichment (${outcome})`);
+    return true;
+  };
 }

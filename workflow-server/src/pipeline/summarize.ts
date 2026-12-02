@@ -1,3 +1,4 @@
+import { jobLeases, JobLeaseLostError } from '../jobs/lease.js';
 // Summarize stage of the pipeline: loads inputs, runs the transcript stage, generates
 // the Gemini summary (with attachments and the parallel transcript translation), writes
 // stage/progress to the job row, persists the note idempotently and clears the transcript
@@ -16,7 +17,7 @@ import { loadSummaryPrompt } from './promptLoaders.js';
 import { getOppositeTranscriptLanguage, loadTranscriptionSettings, transcribeOrReuseCheckpoint, translateTranscriptSegments } from './transcription.js';
 import { buildGeminiAttachmentParts, fallbackAttachmentSection, generateAttachmentSummarySection, parseAttachmentSection, summaryHasAttachmentSection } from './attachments.js';
 import type { SummarizeAudioInput, SummarizeAudioResult } from './types.js';
-import { NoteOwnershipConflictError } from './errors.js';
+import { NoteOwnershipConflictError, NotePersistRejectedError } from './errors.js';
 
 export function inferMeetingStartAt(recordingEndedAt: string | null, durationSeconds: number | null): string | null {
   if (!recordingEndedAt) return null;
@@ -45,7 +46,9 @@ export async function insertNote(input: {
   meetingAt: string | null;
   fileId: string | null;
   audioDurationSeconds: number | null;
-}): Promise<void> {
+  // Selected summary language, for the user-visible message of a rejected fenced write.
+  language?: 'en' | 'ko';
+}, job: JobRef = null): Promise<void> {
   const notePayload = {
     transcription: input.transcriptText,
     transcription_language: input.transcriptionLanguage,
@@ -64,6 +67,27 @@ export async function insertNote(input: {
     audio_file_id: input.fileId,
     duration_seconds: input.audioDurationSeconds,
   };
+  if (job && typeof job !== 'string') {
+    if (job.lost) throw new JobLeaseLostError(job.jobId, job.generation, 'note persistence');
+    const persisted = await jobLeases.persistNote(job, notePayload, 'insert');
+    // Never fall back to an unfenced insert, whatever the outcome.
+    if (persisted.outcome === 'rejected') {
+      // Deterministic (bad payload or type, constraint, missing function or privilege): a rerun
+      // would pay again and fail the same way. The runner fails the job under the still-held
+      // fence and raises an incident.
+      throw new NotePersistRejectedError(input.language ?? 'en', persisted.code, persisted.message);
+    }
+    if (persisted.outcome !== 'ok') {
+      // The RPC also answers false when the note id belongs to another user (DEC-0027 F3).
+      // That is terminal, not a lost lease: the runner fails the job under the still-held
+      // fence and raises an incident instead of leaving it to be re-claimed.
+      if (persisted.outcome === 'lost') await assertNoteNotForeign(input.noteId, input.userId);
+      // A timeout, network error or real fence mismatch is an unknown outcome: defer to recovery.
+      job.lost = true;
+      throw new JobLeaseLostError(job.jobId, job.generation, `note persistence (${persisted.outcome}); deferred for recovery`);
+    }
+    return;
+  }
   // FIX 1: idempotent on the note primary key. A terminal-status write can fail
   // (DB outage) AFTER this insert succeeds, which later strands the job and
   // triggers a retry. If that retry reuses the same noteId, a bare .insert()
@@ -100,14 +124,38 @@ export async function insertNote(input: {
   if (error) throw error;
 }
 
+// Each owner read gets its own bound, so a stalled read cannot hold a job (and its lease
+// heartbeat) open indefinitely. A timeout is a read error.
+export const NOTE_OWNER_READ_TIMEOUT_MS = 15_000;
+
+type NoteOwnerRead = { ok: true; found: boolean; owner: unknown } | { ok: false; error: unknown };
+async function readNoteOwner(noteId: string): Promise<NoteOwnerRead> {
+  const { data, error } = await supabase.from('note').select('user_id').eq('id', noteId)
+    .abortSignal(AbortSignal.timeout(NOTE_OWNER_READ_TIMEOUT_MS)).maybeSingle();
+  if (error) return { ok: false, error };
+  return { ok: true, found: Boolean(data), owner: (data as { user_id?: unknown } | null)?.user_id };
+}
+
+function checkSavedOwner(noteId: string, userId: string, read: { found: boolean; owner: unknown }): void {
+  if (!read.found) throw new Error(`Note ${noteId} was not found after saving it.`);
+  if (read.owner !== userId) throw new NoteOwnershipConflictError(noteId);
+}
+
 // insertNote ignores duplicates, so it cannot tell "my retry" from "someone else's note". Read
 // the owner back and stop before anything (checkpoint cleanup, completion, finalize) treats
 // the note as the job user's. A read error or a vanished row fails closed.
 export async function assertSavedNoteOwnedBy(noteId: string, userId: string): Promise<void> {
-  const { data, error } = await supabase.from('note').select('user_id').eq('id', noteId).maybeSingle();
-  if (error) throw error;
-  if (!data) throw new Error(`Note ${noteId} was not found after saving it.`);
-  if ((data as { user_id?: unknown }).user_id !== userId) throw new NoteOwnershipConflictError(noteId);
+  const read = await readNoteOwner(noteId);
+  if (!read.ok) throw read.error;
+  checkSavedOwner(noteId, userId, read);
+}
+
+// After a fenced persist answered false: an existing note with any other owner (null included)
+// is the ownership conflict. A missing note or a read error stays a lost lease, so recovery
+// (which checks the note again) decides; this never turns an unknown outcome into a failure.
+async function assertNoteNotForeign(noteId: string, userId: string): Promise<void> {
+  const read = await readNoteOwner(noteId);
+  if (read.ok && read.found && read.owner !== userId) throw new NoteOwnershipConflictError(noteId);
 }
 
 // `job` is a pre-S10 job id (id-only writes), an owned S10 execution (every job write
@@ -309,8 +357,24 @@ export async function runSummarizeAudio(input: SummarizeAudioInput, job: JobRef 
     meetingAt: meetingStartAt,
     fileId: input.fileId,
     audioDurationSeconds,
-  });
-  await assertSavedNoteOwnedBy(input.noteId, input.userId);
+    language: input.language,
+  }, job);
+  // A fenced persist already proved the owner atomically (the RPC compares the stored
+  // note's user_id with the job's under the job row lock); this read is kept as the
+  // same check for the unfenced paths and as defense in depth for the fenced one.
+  if (job && typeof job !== 'string') {
+    const read = await readNoteOwner(input.noteId);
+    if (!read.ok) {
+      // Only a failed read (error or timeout) defers: the RPC already proved the owner, so
+      // failing the job would be wrong, and recovery finds the saved note and completes from
+      // it without a rerun. A mismatch or a vanished row still fails closed below.
+      job.lost = true;
+      throw new JobLeaseLostError(job.jobId, job.generation, 'the owner read-back after a fenced note save; deferred for recovery');
+    }
+    checkSavedOwner(input.noteId, input.userId, read);
+  } else {
+    await assertSavedNoteOwnedBy(input.noteId, input.userId);
+  }
 
   // FIX 2: the note (which embeds the transcript) is now durably persisted, so
   // the transcript checkpoint is no longer needed. Best-effort cleanup keeps the

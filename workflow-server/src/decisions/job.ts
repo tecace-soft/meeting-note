@@ -220,6 +220,9 @@ export async function runDecisionExtraction(input: {
   supabase: SupabaseClient;
   apiKey: string;
   noteId: string;
+  // When set (the summarize finalize step), a note stored under any other owner is skipped:
+  // the job user's run never extracts or links someone else's note (DEC-0027).
+  ownerId?: string;
   model: string;
   timeZone: string;
   force?: boolean;
@@ -238,6 +241,7 @@ export async function runDecisionExtraction(input: {
     if (noteError) return { status: 'failed', reason: `note read: ${noteError.message}` };
     if (!note) return { status: 'skipped', reason: 'note not found' };
     const n = note as NoteForExtraction;
+    if (input.ownerId !== undefined && n.user_id !== input.ownerId) return { status: 'skipped', reason: 'note owner mismatch' };
 
     if (!input.force) {
       const { data: prior, error: priorError } = await supabase
