@@ -144,7 +144,7 @@ const FloatingRecorderWidget: React.FC = () => {
                 destructive: true,
               })
             ) {
-              discardRecording();
+              void discardRecording();
             }
           }}
           className="flex h-9 w-9 items-center justify-center rounded-md transition-opacity hover:opacity-80"
