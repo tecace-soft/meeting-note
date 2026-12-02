@@ -323,24 +323,48 @@ describe('RecorderProvider interrupted-recording recovery', () => {
     await waitFor(() => expect(screen.getByTestId('error')).not.toHaveTextContent(GUARD));
   });
 
-  it('startRecording waits for a pending discard, and the new recording survives it', async () => {
+  it('a never-settling cloud delete does not block startRecording, and the new session survives', async () => {
     stubRecordingApis();
     h.latestDraft = cloudDraft();
     const gate = deferred();
-    h.deleteGate = gate.promise;
+    h.deleteGate = gate.promise; // held open for the whole test: the cloud delete never settles
     mount();
     await waitFor(() => expect(screen.getByTestId('offered')).toHaveTextContent('yes'));
 
-    await click('discard'); // cloud delete is held open, so the discard is still pending
+    await click('discard');
     await click('record');
-    expect(h.events).not.toContain('recorder-start');
+    await waitFor(() => expect(screen.getByTestId('recording')).toHaveTextContent('yes'));
+    expect(h.events).not.toContain('cloud-delete-finished');
+    expect(screen.getByTestId('error')).toBeEmptyDOMElement();
+    expect((await counts()).sessions).toBe(1);
+    gate.release();
+  });
 
+  it('a double click on Record starts once and shows no lock error', async () => {
+    stubRecordingApis();
+    mount();
+    await settleMountEffect();
     await act(async () => {
-      gate.release();
+      screen.getByText('record').click();
+      screen.getByText('record').click();
     });
     await waitFor(() => expect(screen.getByTestId('recording')).toHaveTextContent('yes'));
-    expect(h.events.indexOf('cloud-delete-finished')).toBeLessThan(h.events.indexOf('recorder-start'));
-    expect((await counts()).sessions).toBe(1);
+    expect(h.events.filter((event) => event === 'recorder-start')).toHaveLength(1);
+    expect(screen.getByTestId('error')).toBeEmptyDOMElement();
+  });
+
+  it('does not clear the local backup when its owner cannot be read', async () => {
+    await seed({ userId: 'user-a', chunkCount: 2, chunkRows: 2 });
+    mount();
+    await waitFor(() => expect(screen.getByTestId('offered')).toHaveTextContent('yes'));
+
+    vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(() => {
+      throw new Error('read failed');
+    });
+    await click('discard');
+    await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('discardRecordingFailed'));
+    vi.restoreAllMocks();
+    expect(await counts()).toEqual({ sessions: 1, chunks: 2 });
   });
 
   it('the mount cloud lookup is skipped when a recording started while it was pending', async () => {

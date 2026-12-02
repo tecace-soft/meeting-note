@@ -281,12 +281,29 @@ async function clearPersistedRecordingOrThrow(): Promise<void> {
 // Discard must never wipe another account's local backup (shared browser). Reads the slot
 // first and skips the clear when it belongs to a different user.
 async function clearOwnLocalBackupOrThrow(currentUserId: string | undefined): Promise<void> {
-  const existing = await getSession().catch((error) => {
-    console.error('Could not read the local recording session before clearing:', error);
-    return undefined;
-  });
+  // A read failure propagates: when ownership is unknown the backup is not cleared.
+  const existing = await getSession();
   if (existing && isForeignSession(existing, currentUserId)) return;
   await clearPersistedRecordingOrThrow();
+}
+
+const CLOUD_DELETE_TIMEOUT_MS = 15_000;
+
+// Bounds a cloud call so it always settles (the Supabase client has no timeout of its own).
+function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 async function clearPersistedRecording(): Promise<void> {
@@ -514,6 +531,7 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const recordingSessionRef = useRef<RecoverableRecordingSession | null>(null);
   const recordedSessionRef = useRef<RecoverableRecordingSession | null>(null);
   const pendingClearRef = useRef<Promise<void>>(Promise.resolve());
+  const isStartingRef = useRef(false);
   const chunkIndexRef = useRef(0);
   // Guards the 2-hour auto-stop so it fires exactly once per recording.
   const autoStopFiredRef = useRef(false);
@@ -619,22 +637,20 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   // Awaits both deletes (each attempted once, no retries) and reports which one failed.
-  // Runs are serialized through pendingClearRef so startRecording can wait for a late clear
-  // instead of having it wipe the new recording.
+  // Only the local clear is serialized (pendingClearRef) so startRecording can wait for a late
+  // clear instead of having it wipe the new recording. The cloud delete runs in parallel with a
+  // timeout and never blocks starting a recording.
   const clearDraftBackups = useCallback((
     session: RecoverableRecordingSession | null
   ): Promise<{ localOk: boolean; cloudOk: boolean }> => {
-    const run = pendingClearRef.current.then(async () => {
-      const [local, cloud] = await Promise.allSettled([
-        clearOwnLocalBackupOrThrow(user?.id),
-        deleteCloudDraft(session),
-      ]);
+    const localRun = pendingClearRef.current.then(() => clearOwnLocalBackupOrThrow(user?.id));
+    pendingClearRef.current = localRun.then(() => undefined, () => undefined);
+    const cloudRun = withTimeout(deleteCloudDraft(session), CLOUD_DELETE_TIMEOUT_MS, 'Cloud draft delete');
+    return Promise.allSettled([localRun, cloudRun]).then(([local, cloud]) => {
       if (local.status === 'rejected') console.error('Could not clear the local recording backup:', local.reason);
       if (cloud.status === 'rejected') console.error('Could not delete the cloud recording backup:', cloud.reason);
       return { localOk: local.status === 'fulfilled', cloudOk: cloud.status === 'fulfilled' };
     });
-    pendingClearRef.current = run.then(() => undefined);
-    return run;
   }, [user?.id]);
 
   // Always unblocks recording (startRecording overwrites the single local slot anyway) and
@@ -693,12 +709,18 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [recordedFileName, recordedMimeType, releaseScreenWakeLock]);
 
   const startRecording = useCallback(async () => {
+    // Re-entry guard: a double click must not reach the cross-tab lock twice.
+    if (isStartingRef.current) return;
+    isStartingRef.current = true;
     try {
       setRecorderError(null);
       if (recoverableSession) {
         setRecorderError('Recover or discard the interrupted recording before starting a new one.');
         return;
       }
+      // A discard's local clear still running must finish first, or it would wipe this recording.
+      // Only the local clear is awaited; a slow cloud delete never blocks starting.
+      await pendingClearRef.current;
       // Cross-tab guard: acquire the recording lock BEFORE clearPersistedRecording wipes
       // IndexedDB. If another tab holds it, a recording is already live there (single
       // shared session) — refuse rather than clobber it or misreport it as "interrupted".
@@ -710,8 +732,6 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       recordingLockReleaseRef.current = lockRelease;
       clearPlayback();
       startScreenWakeLockKeepAlive();
-      // A discard still running must finish first, or its late clear would wipe this recording.
-      await pendingClearRef.current;
       await clearPersistedRecording();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -867,6 +887,8 @@ export const RecorderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await releaseScreenWakeLock();
       console.error('Error starting recording:', error);
       setRecorderError('Could not access microphone. Please ensure you have granted microphone permissions.');
+    } finally {
+      isStartingRef.current = false;
     }
   }, [clearPlayback, finalizeRecording, recoverableSession, releaseScreenWakeLock, startScreenWakeLockKeepAlive, updateRecoveryStatus, user?.id]);
 
